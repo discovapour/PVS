@@ -103,6 +103,43 @@ int main(int argc,char **argv) {
     for (unsigned i=0;i<100;++i) {fake_time+=1000;oled_task();}
     assert(!inverted && calls==previous_calls+1 && data_calls==previous_data);
     assert(!memcmp(normal,ram,sizeof normal));
+    uint8_t peaks[128]={0};
+    peaks[63]=128;
+    oled_trim(3,'5',false,2500,7500,peaks,false,false,false,-1);
+    for (unsigned i=0;i<100;++i) {fake_time+=1000;oled_task();}
+    assert(ram[3*128+31]==255 && ram[3*128+96]==255 && ram[3*128+63]==255);
+    assert(!ram[3*128+40]);
+    previous_data=data_calls;
+    oled_trim(3,'5',false,3200,7500,peaks,false,false,false,-1);
+    for (unsigned i=0;i<100;++i) {fake_time+=1000;oled_task();}
+    assert(!ram[3*128+31] && ram[3*128+40]==255 && ram[3*128+96]==255);
+    assert(data_calls-previous_data<32); /* Only dirty chunks for a marker move. */
+    uint8_t idle[1024]; memcpy(idle,ram,sizeof ram);
+    oled_trim(3,'5',false,3200,7500,peaks,true,false,false,-1);
+    for (unsigned i=0;i<100;++i) {fake_time+=1000;oled_task();}
+    assert(ram[7*128+57]!=idle[7*128+57] && !memcmp(ram,idle,7*128));
+    previous_data=data_calls;
+    oled_trim(3,'5',false,3200,7500,peaks,true,true,false,-1);
+    for (unsigned i=0;i<100;++i) {fake_time+=1000;oled_task();}
+    assert(ram[7*128+61]==255 && !idle[7*128+61] && data_calls-previous_data<=4);
+    uint8_t loop[1024]; memcpy(loop,ram,sizeof loop);
+    oled_trim(3,'5',false,3200,7500,peaks,true,true,false,63);
+    for (unsigned i=0;i<100;++i) {fake_time+=1000;oled_task();}
+    assert(!ram[3*128+63] && !memcmp(loop,ram,128));
+    previous_data=data_calls;
+    oled_trim(3,'5',false,3200,7500,peaks,true,true,false,72);
+    for (unsigned i=0;i<100;++i) {fake_time+=1000;oled_task();}
+    assert(ram[3*128+63]==255 && ram[3*128+72]==255 && data_calls-previous_data<=12);
+    oled_trim(3,'5',true,9999,10000,peaks,false,false,false,-1);
+    for (unsigned i=0;i<100;++i) {fake_time+=1000;oled_task();}
+    assert(ram[3*128+126]==255 && ram[3*128+127]==255);
+    oled_trim(3,'5',true,2000,10000,peaks,true,false,true,72);
+    for (unsigned i=0;i<100;++i) {fake_time+=1000;oled_task();}
+    assert(ram[3*128+72]==255);
+    oled_show("VOICE","SPEED 072","PITCH 096");
+    oled_home_transport('5',true,true);
+    for (unsigned i=0;i<100;++i) {fake_time+=1000;oled_task();}
+    assert(ram[112]==224 && ram[128+112]==63);
     const char *phrases[12] = {"We are","information","a, e, i","TIYNIY TAYNIY GAYAENTS","black cars","six","our next song is","i love my calculator","phrase 2, button 11","the life i choose","bisector","number sign"};
     oled_bank_list(2, phrases, 12, 0, 0);
     for (unsigned i=0;i<100;++i) {fake_time+=1000;oled_task();}

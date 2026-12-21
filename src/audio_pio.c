@@ -20,7 +20,7 @@
 static uint8_t blocks[2][AUDIO_BLOCK_BYTES] __attribute__((aligned(4)));
 static int channels[2];
 static unsigned program_offset, filling, next_play;
-static size_t used;
+static size_t used, unwritten;
 static volatile bool queued[2];
 /* Hardware BUSY can clear before its completion IRQ is serviced. */
 static volatile int active_channel = -1;
@@ -191,8 +191,18 @@ static bool submit(bool flush) {
     return !stopped;
 }
 
+size_t audio_pwm_pending(void) {
+    uint32_t irq = save_and_disable_interrupts();
+    size_t pending = used + unwritten + 4u * pio_sm_get_tx_fifo_level(pio0, AUDIO_SM);
+    for (unsigned i=0; i<2; ++i)
+        if (queued[i]) pending += 4u * dma_channel_hw_addr(channels[i])->transfer_count;
+    restore_interrupts(irq);
+    return pending;
+}
+
 bool audio_pwm_write(const uint8_t *pcm, size_t count) {
     if (!pcm || stopped) return false;
+    unwritten = count;
     while (count) {
         while (queued[filling] && !stopped) {
             start_if_needed(false);
@@ -216,6 +226,7 @@ bool audio_pwm_write(const uint8_t *pcm, size_t count) {
         used += n;
         pcm += n;
         count -= n;
+        unwritten = count;
         if (used == AUDIO_BLOCK_BYTES && !submit(false)) return false;
         service();
     }

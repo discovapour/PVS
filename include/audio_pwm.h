@@ -10,4 +10,5 @@ void audio_pwm_set_bits(uint8_t bits);
 bool audio_pwm_write(const uint8_t *pcm, size_t count);
 bool audio_pwm_end(void);
 void audio_pwm_stop(void);
+size_t audio_pwm_pending(void);
 void audio_pwm_print_status(void);

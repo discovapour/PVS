@@ -12,6 +12,8 @@
 static uint8_t sample_reserve[131072];
 static size_t reserve_capacity = sizeof sample_reserve;
 static uint32_t pcm_hash;
+static uint8_t recorded[262144];
+static bool record_audio;
 uint8_t *pvs_sample_buffer(size_t *capacity) {
     *capacity = reserve_capacity;
     return sample_reserve;
@@ -35,6 +37,10 @@ void audio_pwm_begin(uint8_t bits) { playing = true; ++begins; last_bits = bits;
 void audio_pwm_set_bits(uint8_t bits) { last_bits = bits; }
 bool audio_pwm_write(const uint8_t *pcm, size_t count) {
     assert(playing && pcm && count <= 128);
+    if (record_audio) {
+        assert(samples + count <= sizeof recorded);
+        memcpy(recorded + samples, pcm, count);
+    }
     for (size_t i = 0; i < count; ++i) {
         uint8_t s = audio_delay_active() ? audio_delay_process_sample(pcm[i]) : pcm[i];
         pcm_hash = pcm_hash * 16777619u ^ s;
@@ -45,6 +51,11 @@ bool audio_pwm_write(const uint8_t *pcm, size_t count) {
 }
 bool audio_pwm_end(void) { bool okay = playing; playing = false; return okay; }
 void audio_pwm_stop(void) { playing = false; }
+static size_t fake_pending;
+static unsigned mark_length, mark_checks;
+static unsigned loop_length, loop_checks;
+static bool change_window;
+size_t audio_pwm_pending(void) { return fake_pending; }
 void audio_pwm_print_status(void) {}
 
 static void before_word(void *context) {
@@ -56,6 +67,25 @@ static void before_word(void *context) {
 static void service(void *context) {
     (void)context;
     ++services;
+    if (playing && loop_length) {
+        unsigned heard = samples > fake_pending ? samples - fake_pending : 0;
+        unsigned start = loop_length / 4;
+        unsigned span = (loop_length+1)/2 - start;
+        if (change_window && heard >= span) {
+            heard -= span;
+            start = loop_length / 2;
+            span = (loop_length*3+3)/4 - start;
+        } else if (!change_window) {
+            span = (loop_length*2510+9999)/10000 - start;
+        }
+        unsigned expected = (start + heard%span) * 10000u / loop_length;
+        assert(sam_pvs_play_position() == expected);
+        ++loop_checks;
+    }
+    if (playing && mark_length && samples >= 256) {
+        assert(sam_pvs_play_position() == (samples - fake_pending) * 10000u / mark_length);
+        ++mark_checks;
+    }
     if (cancel_at && samples >= cancel_at) sam_pvs_stop();
 }
 static void reset(void) {
@@ -75,10 +105,95 @@ static uint32_t random_next(void) {
     return random_state;
 }
 
+static void test_trim(const char *text, bool phonetic) {
+    reset();
+    record_audio = true;
+    assert(sam_pvs_play(text, phonetic, 0, 10000));
+    record_audio = false;
+    unsigned length = samples;
+    unsigned start = length * 2345u / 10000u, end = (length * 6789u + 9999u) / 10000u;
+    uint32_t expected = 2166136261u;
+    for (unsigned i = start; i < end; ++i) expected = expected * 16777619u ^ recorded[i];
+    uint8_t preview[128];
+    assert(sam_pvs_waveform());
+    memcpy(preview, sam_pvs_waveform(), sizeof preview);
+    bool nonzero = false;
+    for (unsigned x = 0; x < sizeof preview; ++x) nonzero |= preview[x] > 0;
+    assert(nonzero);
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        if (pass) {
+            assert(sam_pvs_say("Preset loaded"));
+            assert(!memcmp(preview, sam_pvs_waveform(), sizeof preview));
+        }
+        reset();
+        assert(sam_pvs_play(text, phonetic, 2345, 6789));
+        assert(samples == end - start && pcm_hash == expected);
+        assert(!memcmp(preview, sam_pvs_waveform(), sizeof preview));
+    }
+    reset();
+    assert(!sam_pvs_play(text, phonetic, 5000, 5000));
+    assert(!sam_pvs_play(text, phonetic, 5000, 10001));
+    assert(!samples && !playing);
+    cancel_at = 128;
+    assert(!sam_pvs_play(text, phonetic, 5000, 9000));
+    assert(!sam_pvs_is_busy() && !playing);
+}
+
+static unsigned passes;
+static bool repeat_three(uint16_t *start, uint16_t *end) {
+    ++passes;
+    if (passes == 1) { *start = 5000; *end = 7500; }
+    return passes < 3;
+}
+static bool repeat_forever(uint16_t *start, uint16_t *end) {
+    (void)start; (void)end;
+    return true;
+}
+static void test_loop(const char *text, bool phonetic) {
+    reset();
+    record_audio = true;
+    assert(sam_pvs_play(text,phonetic,0,10000));
+    record_audio = false;
+    unsigned length = samples, first = length / 4, middle = length / 2;
+    unsigned end1 = (length+1)/2, end2 = (length*3+3)/4;
+    uint32_t expected = 2166136261u;
+    for (unsigned pass=0; pass<3; ++pass)
+        for (unsigned i=pass ? middle : first; i<(pass ? end2 : end1); ++i)
+            expected = expected*16777619u ^ recorded[i];
+    reset(); passes=0;
+    loop_length=length; change_window=true; fake_pending=384; loop_checks=0;
+    assert(sam_pvs_loop(text,phonetic,2500,5000,repeat_three));
+    assert(passes==3 && samples==end1-first+2*(end2-middle) && pcm_hash==expected);
+    assert(begins==1 && !playing && !sam_pvs_is_busy());
+    assert(loop_checks);
+    /* Multiple turns can fit inside a single DMA block. */
+    reset(); cancel_at=2048; loop_checks=0; change_window=false;
+    assert(!sam_pvs_loop(text,phonetic,2500,2510,repeat_forever));
+    assert(loop_checks);
+    loop_length=0; fake_pending=0;
+    reset(); cancel_at=1024;
+    fake_pending=163; mark_length=length; mark_checks=0;
+    assert(!sam_pvs_loop(text,phonetic,0,10000,repeat_forever));
+    assert(mark_checks && !sam_pvs_play_position());
+    fake_pending=mark_length=0;
+    reset(); cancel_at=384;
+    assert(!sam_pvs_loop(text,phonetic,4999,5000,repeat_forever));
+    assert(samples>=384 && samples<512 && !playing && !sam_pvs_is_busy());
+    reset();
+    assert(sam_pvs_play(text,phonetic,2500,5000));
+    assert(samples==end1-first);
+}
+
 int main(void) {
     sam_pvs_init();
     sam_pvs_set_word_callback(before_word, NULL);
     sam_pvs_set_service_callback(service, NULL);
+    test_trim("HELLO THERE MY FRIEND", false);
+    test_loop("HELLO THERE MY FRIEND", false);
+    reserve_capacity = 128;
+    test_trim("/HEH4LOW WER4LD", true); /* The cache cannot hold even one word. */
+    test_loop("/HEH4LOW WER4LD", true);
+    reserve_capacity = sizeof sample_reserve;
     reset();
     assert(sam_pvs_say("HELLO THERE"));
     assert(words == 2 && begins == 2 && samples > 1000 && services > 0);

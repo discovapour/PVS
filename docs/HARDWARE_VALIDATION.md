@@ -48,6 +48,34 @@ PIO FIFO buffering; hardware testing must confirm continuity at 88200 Hz.
 6. Move pots between words in a long phrase. Voice changes apply at word
    boundaries, while sample-rate changes apply during playback.
 
+## Sample page selector and Trim
+
+1. Play a phrase, tap B and hold the second B press. Verify Trim appears
+   first at either end of the red pot's travel. Sweep both directions and
+   release on each of the four pages. Check that browsing leaves rate,
+   bit depth and delay values intact.
+2. In Trim, select Start with `*` and End with `#`. Move each knob during
+   idle and speech. Confirm the corresponding marker moves, the selected
+   number updates and the other endpoint stays fixed. Listen for dropouts.
+3. Retrigger the same phrase to audition both cuts. Repeat on phonetic input
+   and on a phrase longer than the sample cache. Reset the endpoints with
+   double taps. Verify the full waveform and playback return.
+4. Check separate settings across keys and banks, including MIDI triggering,
+   chromatic pitch and phrase locks. Power cycle and confirm full playback.
+5. Start A+B from Voice and Trim, in both orders. Hold both, then release
+   them separately. Confirm one toggle, no page change, no lock write and
+   an inverted repeat icon next to the play indicator. Stop with A+B.
+6. Loop a short cut and move each handle. Check the next pass uses the new
+   bounds. Press 0 in Trim to play once and stop. Confirm 0 outside Trim
+   still triggers phrase 11. Repeat with an uncached phrase and delay on.
+7. In Trim press *+#, release both, and check the moving cursor on MARK.
+   Tap * then # at two audible landmarks. Check the cut with 0, then
+   repeat without setting an end and verify the previous cut is retained.
+8. Loop the middle half of a phrase in Trim. Check that the moving pointer
+   follows playback, wraps at End, leaves both handles intact and disappears
+   on stop. Change the rate and repeat at 8 kHz and 88.2 kHz. Listen for
+   dropouts and check the OLED error counter after several passes.
+
 ## Matrix and LEDs
 
 1. Verify all physical buttons against this reference layout:

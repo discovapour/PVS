@@ -24,6 +24,66 @@ static uint8_t *cache_pcm;
 static size_t cache_capacity;
 static unsigned cache_hits, cache_misses;
 
+/* Compact a streaming envelope in place. A phrase can exceed the PCM cache.
+ * Keep the finished preview separate so preset announcements never replace it. */
+static uint8_t peaks[256], waveform[128];
+static uint32_t position, bucket_size, first, limit, preview_length;
+static bool measuring, collecting, preview_matches, repeating;
+static sam_voice_t preview_voice;
+
+/* Record changes of loop bounds, not individual passes. At 8 kHz the
+ * 4096-sample DMA queue can span eleven 50 ms knob updates. */
+typedef struct { uint64_t offset; uint32_t start, length; } play_window_t;
+static play_window_t windows[16];
+static unsigned window_count;
+static uint64_t written;
+
+const uint8_t *sam_pvs_waveform(void) { return preview_length ? waveform : NULL; }
+
+static bool matches_preview_voice(void) {
+    return voice.speed == preview_voice.speed && voice.pitch == preview_voice.pitch &&
+           voice.mouth == preview_voice.mouth && voice.throat == preview_voice.throat &&
+           voice.sample_rate == preview_voice.sample_rate;
+}
+
+static void record_peaks(const uint8_t *pcm, size_t count) {
+    uint32_t at = position;
+    while (count) {
+        if (at == sizeof peaks * bucket_size) {
+            for (unsigned i = 0; i < sizeof peaks / 2; ++i) {
+                uint8_t a = peaks[2*i], b = peaks[2*i+1];
+                peaks[i] = a > b ? a : b;
+            }
+            memset(peaks + sizeof peaks / 2, 0, sizeof peaks / 2);
+            bucket_size *= 2;
+        }
+        unsigned bin = at / bucket_size;
+        size_t n = bucket_size - (at % bucket_size);
+        if (n > count) n = count;
+        if (pcm) {
+            for (size_t i = 0; i < n; ++i) {
+                int v = (int)*pcm++ - 128;
+                if (v < 0) v = -v;
+                if (v > peaks[bin]) peaks[bin] = (uint8_t)v;
+            }
+        }
+        at += n;
+        count -= n;
+    }
+}
+
+static void publish_preview(void) {
+    preview_length = position;
+    if (!position) return;
+    for (unsigned x = 0; x < sizeof waveform; ++x) {
+        uint32_t lo = (uint64_t)x * position / sizeof waveform / bucket_size;
+        uint32_t hi = (((uint64_t)(x+1) * position - 1) / sizeof waveform) / bucket_size;
+        waveform[x] = peaks[lo];
+        for (uint32_t b = lo + 1; b <= hi; ++b)
+            if (peaks[b] > waveform[x]) waveform[x] = peaks[b];
+    }
+}
+
 static void (*service_callback)(void *), (*word_callback)(void *);
 static void *service_context, *word_context;
 
@@ -80,6 +140,23 @@ static void service(void) {
     if (service_callback) service_callback(service_context);
     tight_loop_contents();
 }
+static bool write_pcm(const uint8_t *pcm, size_t count) {
+    if (repeating) written += count;
+    return audio_pwm_write(pcm, count);
+}
+/* Clip only at the output. The word cache always contains the original PCM. */
+static bool emit_pcm(const uint8_t *samples, size_t count) {
+    if (collecting) record_peaks(samples, count);
+    uint32_t at = position;
+    position += count;
+    if (measuring || position <= first || at >= limit) {
+        service();
+        return !cancelled;
+    }
+    size_t skip = at < first ? first - at : 0;
+    if (position > limit) count = limit - at;
+    return !cancelled && write_pcm(samples + skip, count - skip);
+}
 static bool pcm_sink(const uint8_t *samples, size_t count, void *unused) {
     (void)unused;
     if (capturing && !capture_overflow) {
@@ -88,9 +165,10 @@ static bool pcm_sink(const uint8_t *samples, size_t count, void *unused) {
             cache_used += count;
         } else capture_overflow = true;
     }
-    return !cancelled && audio_pwm_write(samples, count);
+    return emit_pcm(samples, count);
 }
 static void begin_word_audio(void) {
+    if (measuring) return;
     if (!stream_open) {
         audio_pwm_begin(voice.bit_depth);
         stream_open = true;
@@ -99,12 +177,13 @@ static void begin_word_audio(void) {
     }
 }
 static bool finish_word_audio(bool okay) {
+    if (measuring) return okay && !cancelled;
     if (!okay || cancelled) {
         audio_pwm_stop();
         stream_open = false;
         return false;
     }
-    if (!audio_delay_active()) {
+    if (!repeating && !audio_delay_active()) {
         okay = audio_pwm_end();
         stream_open = false;
     }
@@ -115,7 +194,7 @@ static bool stream_silence(size_t sample_count) {
     memset(silence, 128, sizeof silence);
     while (sample_count && !cancelled) {
         size_t chunk = sample_count > sizeof silence ? sizeof silence : sample_count;
-        if (!audio_pwm_write(silence, chunk)) return false;
+        if (!write_pcm(silence, chunk)) return false;
         sample_count -= chunk;
     }
     return !cancelled;
@@ -144,12 +223,19 @@ static bool render_word(const char *text, bool phonetic) {
         if (entry->speed == key.speed && entry->pitch == key.pitch &&
             entry->mouth == key.mouth && entry->throat == key.throat) {
             ++cache_hits;
+            if (!collecting && position + entry->count <= first) {
+                position += entry->count;
+                service();
+                return !cancelled;
+            }
             begin_word_audio();
             bool okay = true;
-            for (size_t n = 0; n < entry->count && okay && !cancelled;) {
+            size_t n = !collecting && first > position ? first - position : 0;
+            position += n;
+            while (n < entry->count && okay && !cancelled && position < limit) {
                 size_t count = entry->count - n;
                 if (count > 128) count = 128;
-                okay = audio_pwm_write(cache_pcm + entry->offset + n, count);
+                okay = emit_pcm(cache_pcm + entry->offset + n, count);
                 n += count;
             }
             return finish_word_audio(okay);
@@ -200,37 +286,30 @@ static unsigned punctuation_pause(char c) {
     }
 }
 static bool pause_ms(unsigned milliseconds) {
-    if (stream_open && audio_delay_active()) {
-        size_t samples = (size_t)(((uint64_t)milliseconds * voice.sample_rate) / 1000u);
-        return stream_silence(samples);
+    uint32_t count = (uint64_t)milliseconds * voice.sample_rate / 1000u;
+    if (collecting) record_peaks(NULL, count);
+    uint32_t at = position;
+    position += count;
+    if (measuring || position <= first || at >= limit) return !cancelled;
+    uint32_t begin = at < first ? first : at;
+    uint32_t end = position > limit ? limit : position;
+    if (repeating || (stream_open && audio_delay_active())) {
+        if (!stream_open) begin_word_audio();
+        return stream_silence(end - begin);
     }
+    if (end - begin != count) milliseconds = (end - begin) * 1000u / voice.sample_rate;
     absolute_time_t until = make_timeout_time_ms(milliseconds);
     while (!cancelled && !time_reached(until)) service();
     return !cancelled;
 }
 
-static bool speak(const char *text, bool phonetic) {
-    if (!text || busy) return false;
-    size_t total = 0;
-    while (text[total] && total < PVS_MAX_PHRASE) ++total;
-    if (total == PVS_MAX_PHRASE) {
-        printf("Speech input exceeds %u bytes\n", PVS_MAX_PHRASE - 1u);
-        return false;
-    }
-    cache_pcm = pvs_sample_buffer(&cache_capacity);
-    if (strcmp(cache_text, text) || cache_phonetic != phonetic) {
-        memcpy(cache_text, text, total + 1);
-        cache_phonetic = phonetic;
-        cache_used = segment_count = 0;
-    }
+static bool render_pass(const char *text, size_t total, bool phonetic) {
     segment_cursor = 0;
-    busy = true;
-    cancelled = false;
-    stream_open = false;
+    position = 0;
     bool okay = true;
     size_t at = 0;
     char word[PVS_MAX_PHRASE];
-    while (at < total && okay && !cancelled) {
+    while (at < total && okay && !cancelled && position < limit) {
         while (at < total && isspace((unsigned char)text[at])) ++at;
         size_t start = at;
         while (at < total && !isspace((unsigned char)text[at])) ++at;
@@ -238,7 +317,8 @@ static bool speak(const char *text, bool phonetic) {
         if (!length) break;
         memcpy(word, text + start, length);
         word[length] = '\0';
-        if (word_callback) word_callback(word_context);
+        if (!measuring && word_callback) word_callback(word_context);
+        if (collecting && !matches_preview_voice()) preview_matches = false;
         if (cancelled) break;
         if (phonetic) {
             /* /H and /X are actual two-character SAM phonemes. Strip an
@@ -251,7 +331,7 @@ static bool speak(const char *text, bool phonetic) {
             /* Match SAM._split_token: punctuation separates subwords and adds
              * its pause without introducing another word-modulation update. */
             size_t begin = 0;
-            for (size_t i = 0; i <= length && okay && !cancelled; ++i) {
+            for (size_t i = 0; i <= length && okay && !cancelled && position < limit; ++i) {
                 unsigned pause = punctuation_pause(word[i]);
                 if (i != length && !pause) continue;
                 word[i] = '\0';
@@ -264,17 +344,146 @@ static bool speak(const char *text, bool phonetic) {
         }
         service();
     }
+    return okay && !cancelled;
+}
+
+static bool finish_stream(bool okay) {
     if (stream_open) {
         if (okay && !cancelled && audio_delay_active()) okay = drain_delay_tail();
         if (okay && !cancelled) okay = audio_pwm_end();
         else audio_pwm_stop();
         stream_open = false;
     }
+    return okay && !cancelled;
+}
+
+static void set_window(uint16_t start, uint16_t end, size_t buffered) {
+    uint32_t previous_first = first, previous_limit = limit;
+    first = (uint64_t)preview_length * start / SAM_TRIM_FULL;
+    limit = ((uint64_t)preview_length * end + SAM_TRIM_FULL - 1u) / SAM_TRIM_FULL;
+    if (limit <= first || (first == previous_first && limit == previous_limit)) return;
+    if (window_count == sizeof windows / sizeof windows[0]) {
+        --window_count;
+        memmove(windows, windows+1, window_count * sizeof windows[0]);
+    }
+    windows[window_count++] = (play_window_t){written + buffered, first, limit - first};
+}
+
+uint16_t sam_pvs_play_position(void) {
+    if (!busy || measuring || !preview_length || !stream_open || cancelled) return 0;
+    if (in_tail) return SAM_TRIM_FULL;
+    size_t pending = audio_pwm_pending();
+    uint32_t audible;
+    if (repeating && window_count) {
+        uint64_t played = written > pending ? written - pending : 0;
+        unsigned i = window_count - 1;
+        while (i && windows[i].offset > played) --i;
+        const play_window_t *w = &windows[i];
+        uint64_t elapsed = played > w->offset ? played - w->offset : 0;
+        audible = w->start + elapsed % w->length;
+    } else {
+        uint32_t at = position < limit ? position : limit;
+        audible = at > pending ? at - pending : 0;
+        if (audible < first) audible = first;
+    }
+    if (audible >= preview_length) return SAM_TRIM_FULL;
+    return (uint16_t)((uint64_t)audible * SAM_TRIM_FULL / preview_length);
+}
+
+/* Reuse complete dry PCM as a ring. Batch short loops so even a one-sample
+ * window services the hardware once per audio block, not once per sample. */
+static bool cached_loop(sam_repeat_fn next_pass, uint16_t start, uint16_t end) {
+    uint8_t block[128];
+    size_t used = 0;
+    begin_word_audio();
+    while (!cancelled) {
+        uint32_t at = first;
+        while (at < limit && !cancelled) {
+            size_t count = limit - at;
+            if (count > sizeof block - used) count = sizeof block - used;
+            memcpy(block + used, cache_pcm + at, count);
+            at += count;
+            position = at;
+            used += count;
+            if (used == sizeof block) {
+                if (!write_pcm(block, used)) return false;
+                used = 0;
+            }
+        }
+        if (cancelled || !next_pass(&start, &end)) break;
+        if (start >= end || end > SAM_TRIM_FULL) return false;
+        set_window(start, end, used);
+    }
+    return !cancelled && (!used || write_pcm(block, used));
+}
+
+static bool speak(const char *text, bool phonetic, bool phrase, uint16_t start, uint16_t end,
+                  sam_repeat_fn next_pass) {
+    if (!text || busy || start >= end || end > SAM_TRIM_FULL) return false;
+    size_t total = 0;
+    while (total < PVS_MAX_PHRASE && text[total]) ++total;
+    if (total == PVS_MAX_PHRASE) return false;
+    cache_pcm = pvs_sample_buffer(&cache_capacity);
+    if (strcmp(cache_text, text) || cache_phonetic != phonetic) {
+        memcpy(cache_text, text, total + 1);
+        cache_phonetic = phonetic;
+        cache_used = segment_count = 0;
+        preview_matches = false;
+    }
+    busy = true;
+    cancelled = false;
+    written = window_count = 0;
+    stream_open = false;
+    bool trimmed = start || end != SAM_TRIM_FULL || next_pass;
+    bool reuse = preview_matches && preview_length && matches_preview_voice();
+    first = 0;
+    limit = UINT32_MAX;
+    bool okay = true;
+    /* A new voice or a cache miss needs a length before applying percentage
+     * bounds. Measure silently with the existing cache and service callbacks. */
+    if (phrase && (!trimmed || !reuse)) {
+        /* Keep the previous envelope visible while retriggering the same sound. */
+        if (!reuse) preview_length = 0;
+        preview_voice = voice;
+        preview_matches = true;
+        bucket_size = 128;
+        memset(peaks, 0, sizeof peaks);
+        collecting = true;
+        measuring = trimmed;
+        okay = render_pass(text, total, phonetic);
+        measuring = collecting = false;
+        if (okay) publish_preview();
+    }
+    if (okay && trimmed) set_window(start, end, 0);
+    if (okay && next_pass) {
+        repeating = true;
+        /* Punctuation pauses and uncached words need the streaming path. */
+        if (!preview_length) okay = false;
+        else if (cache_used == preview_length && preview_matches)
+            okay = cached_loop(next_pass, start, end);
+        else {
+            do {
+                okay = render_pass(text, total, phonetic);
+                if (!okay || !position || !next_pass(&start, &end)) break;
+                if (start >= end || end > SAM_TRIM_FULL) { okay = false; break; }
+                set_window(start, end, 0);
+            } while (!cancelled);
+        }
+        repeating = false;
+    } else if (okay && (!phrase || trimmed)) okay = render_pass(text, total, phonetic);
+    okay = finish_stream(okay);
     if (!okay && !cancelled) printf("SAM rejected malformed or oversized input\n");
     audio_pwm_stop();
     busy = false;
     return okay && !cancelled;
 }
 
-bool sam_pvs_say(const char *text) { return speak(text, false); }
-bool sam_pvs_say_phonetic(const char *phonetic) { return speak(phonetic, true); }
+bool sam_pvs_say(const char *text) { return speak(text, false, false, 0, SAM_TRIM_FULL, NULL); }
+bool sam_pvs_say_phonetic(const char *phonetic) { return speak(phonetic, true, false, 0, SAM_TRIM_FULL, NULL); }
+bool sam_pvs_play(const char *text, bool phonetic, uint16_t start, uint16_t end) {
+    return speak(text, phonetic, true, start, end, NULL);
+}
+bool sam_pvs_loop(const char *text, bool phonetic, uint16_t start, uint16_t end,
+                  sam_repeat_fn next_pass) {
+    return next_pass && speak(text, phonetic, true, start, end, next_pass);
+}

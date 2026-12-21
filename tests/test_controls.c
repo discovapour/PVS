@@ -132,6 +132,44 @@ static bool mock_speech(const char *text, bool phonetic) {
 }
 bool sam_pvs_say(const char *text) { return mock_speech(text, false); }
 bool sam_pvs_say_phonetic(const char *text) { return mock_speech(text, true); }
+static uint16_t played_start, played_end, shown_start, shown_end;
+static char shown_key;
+static bool shown_edit_end, shown_play, shown_loop;
+static unsigned loop_calls;
+static uint16_t mark_position;
+static int shown_cursor;
+uint16_t sam_pvs_play_position(void) { return mark_position; }
+void oled_home_transport(char key, bool playing, bool looping) {
+    shown_key = key; shown_play = playing; shown_loop = looping;
+}
+static void (*during_loop)(void);
+const uint8_t *sam_pvs_waveform(void) { static uint8_t peaks[128]; return peaks; }
+bool sam_pvs_play(const char *text, bool phonetic, uint16_t start, uint16_t end) {
+    played_start = start;
+    played_end = end;
+    return mock_speech(text, phonetic);
+}
+bool sam_pvs_loop(const char *text, bool phonetic, uint16_t start, uint16_t end,
+                  sam_repeat_fn next_pass) {
+    assert(text && !audio_busy && !phonetic && start < end);
+    if (!next_pass(&start, &end)) assert(start == 0 && end == SAM_TRIM_FULL);
+    played_start = start; played_end = end;
+    ++loop_calls;
+    audio_busy = true;
+    assert(during_loop);
+    during_loop();
+    assert(!audio_busy);
+    return false;
+}
+void oled_trim(unsigned bank, char key, bool edit_end, uint16_t start, uint16_t end,
+               const uint8_t *peaks, bool playing, bool looping, bool marking, int cursor) {
+    assert(!marking || !looping);
+    shown_cursor = cursor;
+    (void)bank; (void)peaks;
+    shown_play = playing; shown_loop = looping;
+    shown_key = key; shown_edit_end = edit_end;
+    shown_start = start; shown_end = end;
+}
 
 bool storage_init(void) { ++storage_initializations; return true; }
 void storage_set_status_callback(void (*callback)(void)) { status_callback = callback; }
@@ -507,7 +545,7 @@ static void chord_during_word(unsigned word) {
 }
 static void test_edit_chord(void) {
     boot(); press(13); press(16); tick(1);
-    assert(edit_active && edit_entries == 1);
+    assert(edit_active && edit_entries == 1 && delay_clears > 0);
     release(13); release(16);
     edit_active = false; reload_ready = true; tick(1);
     pair(0, 0, 0, 0); pair(6, 0, 0, 0);
@@ -957,11 +995,188 @@ static void test_phrase_empty(void) {
     assert(!strcmp(pvs_trigger_key(11),"range"));
 }
 
+static void enter_trim(void) {
+    tap(14); press(14); tick(210); tick(55);
+    assert(!strcmp(screen[1], "TRIM"));
+    release(14); tick(60);
+    pvs_controls_t c; pvs_controls_read(&c); assert(c.mode == 9);
+}
+static void test_sample_selector(void) {
+    boot(); tick(3100);
+    tap(14); press(14); tick(210); tick(55);
+    assert(!strcmp(screen[1], "TRIM"));
+    const char *pages[] = {"SAMPLE","DELAY","DELAY FX","TRIM"};
+    for (unsigned i = 0; i < 4; ++i) {
+        raw1 -= 8192; tick(60); tick(60); assert(!strcmp(screen[1], pages[i]));
+    }
+    raw1 += 8192; tick(60); tick(60); assert(!strcmp(screen[1], "DELAY FX"));
+    release(14); tick(60);
+    pvs_controls_t c; pvs_controls_read(&c);
+    assert(c.mode == 8 && c.voice.sample_rate == 22050 && rendered_delay_mix == 50);
+    tap(14); tick(301); press(14); tick(250); release(14);
+    pvs_controls_read(&c); assert(c.mode == 7); /* Too late for the double tap. */
+    tap(14); press(14); tick(250); tap(10); release(14);
+    assert(lock_writes == 1 && disk_locks[0][9].flags == LOCK_SAMPLE);
+    pvs_controls_read(&c); assert(c.mode == 8);
+}
+static void trim_during_word(unsigned word) {
+    if (word) return;
+    during_word = NULL;
+    const uint16_t b = 1u << 13;
+    matrix_event.down = b | 1u;
+    matrix_event.pressed = b;
+    service_callback(service_context);
+    matrix_event.down = 1; matrix_event.released = b;
+    service_callback(service_context);
+    matrix_event.down = b | 1u; matrix_event.pressed = b;
+    service_callback(service_context);
+    now_ms += 240;
+    matrix_event.down = 1; matrix_event.released = b;
+    service_callback(service_context);
+    matrix_event.down = 1 | (1u << 11); matrix_event.pressed = 1u << 11;
+    service_callback(service_context);
+    matrix_event.down = 1; matrix_event.released = 1u << 11;
+    service_callback(service_context);
+    raw1 = 32767;
+    assert(audio_busy);
+}
+
+static void test_trim_during_speech(void) {
+    raw1 = 65535;
+    boot(); during_word = trim_during_word; press(1);
+    assert(played_end == SAM_TRIM_FULL && spoken_count == 2 && speech_calls == 1);
+    tick(60); release(1);
+    assert(shown_edit_end && shown_end == 5000);
+    tap(1);
+    assert(played_end == 5000 && speech_calls == 2 && !lock_writes);
+}
+
+static void test_trim(void) {
+    boot(); enter_trim(); assert(shown_key == '-');
+    tap(10); tap(12); assert(!speech_calls);
+    tap(1); tick(60); assert(shown_key == '1' && played_end == 10000);
+    tap(10); raw1 = 49151; tick(60);
+    assert(!shown_edit_end && shown_start == 2500 && shown_end == 10000);
+    raw2 = 0; tick(60); assert(shown_start == 2600);
+    tap(12); raw1 = 16383; tick(60);
+    assert(shown_edit_end && shown_end == 7500 && spoken_count == 2);
+    tap(1); assert(played_start == 2600 && played_end == 7500);
+    raw1 = 65535; tick(60); assert(shown_end == 2601);
+    tap(12); tap(12); tick(60); assert(shown_end == 10000);
+    tap(2); assert(played_start == 0 && played_end == 10000);
+    tap(14); tap(10); tap(12); assert(!strcmp(spoken[spoken_count-1].text, "phrase12"));
+    select_bank(2); tap(1); assert(played_start == 0);
+    select_bank(1); pvs_midi_note(36,127); tick(60); assert(played_start == 2600);
+    tap(15); tap(12); assert(played_start == 2600);
+    assert(!preset_writes && !lock_writes);
+}
+
+static void loop_event(uint16_t down, uint32_t elapsed) {
+    now_ms += elapsed;
+    test_time_us = (uint64_t)now_ms * 1000;
+    matrix_event.pressed = down & ~matrix_event.down;
+    matrix_event.released = matrix_event.down & ~down;
+    matrix_event.down = down;
+    service_callback(service_context);
+}
+enum { AB = 3u << 12, MARK_KEYS = (1u << 9) | (1u << 11) };
+static void toggle_loop(void) {
+    event(AB,0,60);
+    event(0,matrix_event.down & AB,60);
+}
+static void loop_stop(void) {
+    mark_position = 3000;
+    loop_event(0, 60);
+    assert(shown_play && shown_loop && shown_key=='1');
+    assert(shown_cursor == 38);
+    mark_position = 7400;
+    loop_event(0, 60);
+    assert(shown_cursor == 93);
+    mark_position = 2500;
+    loop_event(0, 60);
+    assert(shown_cursor == 31);
+    for (unsigned i=0; i<70; ++i) {
+        loop_event(1u << (i%2 ? 9 : 11), 20);
+        loop_event(0, 20);
+    }
+    loop_event(1u<<13, 60);
+    loop_event(AB, 60);
+}
+static void loop_to_once(void) {
+    loop_event(0, 60);
+    loop_event(1u<<10, 60);
+}
+static void loop_to_midi(void) { loop_event(0,60); pvs_midi_note(37,100); }
+static void loop_to_edit(void) { edit_request = true; loop_event(0,60); }
+static void loop_exit(void) { loop_event(0,60); loop_event(1u<<13,60); loop_event(0,60); }
+static void home_stop(void) {
+    loop_event(AB,60); /* Holding both does not toggle twice. */
+    assert(shown_play && shown_loop && shown_key=='1');
+    loop_event(1u<<12,60); loop_event(0,60);
+    loop_event(AB,60);
+}
+static void mark_range(void) {
+    loop_event(0,60);
+    assert(shown_cursor==0 && shown_play && !shown_loop);
+    mark_position=2000;
+    loop_event(1u<<9,60);
+    loop_event(0,60);
+    assert(shown_start==2000 && shown_cursor==25 && shown_edit_end);
+    mark_position=6310;
+    loop_event(1u<<11,60);
+}
+static void test_home_loop(void) {
+    boot(); tick(3100); toggle_loop(); assert(!loop_calls);
+    tap(11); assert(speech_calls==1);
+    tap(1); during_loop=home_stop;
+    press(13); press(14); release(13); release(14); tick(60);
+    pvs_controls_t c; pvs_controls_read(&c);
+    assert(!c.mode && loop_calls==1 && !shown_play && !shown_loop && !lock_writes);
+    tap(14); press(14); tick(210); press(13); release(14); release(13); tick(60);
+    pvs_controls_read(&c);
+    assert(c.mode==2 && loop_calls==2 && !shown_loop);
+    enter_trim(); during_loop=mark_range;
+    event(MARK_KEYS,0,60); event(0,MARK_KEYS,60);
+    tap(11); tick(60);
+    assert(played_start==2000 && played_end==6310 && shown_cursor==-1);
+    tap(13); during_loop=home_stop; toggle_loop();
+    assert(played_start==2000 && played_end==6310 && loop_calls==4);
+}
+static void test_trim_transport(void) {
+    boot(); enter_trim(); tap(11);
+    assert(!loop_calls && !speech_calls);
+    tap(1); tap(10); raw1=49151; tick(60);
+    tap(12); raw1=16383; tick(60);
+    clear_spoken(); during_loop=loop_stop;
+    toggle_loop(); tick(60);
+    assert(loop_calls==1 && !speech_calls && !shown_play && !shown_loop && shown_cursor==-1);
+    assert(played_start==2500 && played_end==7500);
+    tap(11); tick(60);
+    assert(speech_calls==1 && loop_calls==1 && played_start==2500 && played_end==7500);
+    during_loop=loop_to_once; toggle_loop(); release(11);
+    assert(loop_calls==2 && speech_calls==2);
+    during_loop=loop_exit; toggle_loop();
+    pvs_controls_t c; pvs_controls_read(&c);
+    assert(c.mode==2 && loop_calls==3);
+    tap(11); assert(speech_calls==3); /* Normal Sample still plays phrase 11. */
+    enter_trim(); tap(1);
+    lock_short(14,11); assert(lock_writes==1 && !preset_writes);
+    during_loop=loop_to_midi; toggle_loop(); tick(60);
+    assert(loop_calls==4 && shown_key=='2' && spoken[spoken_count-1].phonetic);
+    tap(1); during_loop=loop_to_edit; toggle_loop(); tick(60);
+    assert(loop_calls==5 && edit_active && !audio_busy);
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     if (!strcmp(argv[1], "bootsel")) { test_bootsel(); return 0; }
     if (!strcmp(argv[1], "bootsel_eject")) { test_bootsel_eject(); return 0; }
-    if (!strcmp(argv[1], "phrase_metadata")) test_phrase_metadata();
+    if (!strcmp(argv[1], "trim")) test_trim();
+    else if (!strcmp(argv[1], "home_loop")) test_home_loop();
+    else if (!strcmp(argv[1], "trim_transport")) test_trim_transport();
+    else if (!strcmp(argv[1], "trim_during_speech")) test_trim_during_speech();
+    else if (!strcmp(argv[1], "sample_selector")) test_sample_selector();
+    else if (!strcmp(argv[1], "phrase_metadata")) test_phrase_metadata();
     else if (!strcmp(argv[1], "phrase_long")) test_phrase_long();
     else if (!strcmp(argv[1], "phrase_empty")) test_phrase_empty();
     else if (!strcmp(argv[1], "midi_controls")) test_midi_controls();

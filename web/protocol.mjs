@@ -43,7 +43,7 @@ export function parseParams(line) {
   if(fields.length!==15||fields[0]!=='PVS'||fields[1]!=='PARAMS'||fields[2]!=='1')return null;
   for(let i=3;i<14;i++)if(!/^\d+$/.test(fields[i]))return null;
   const values=fields.slice(3,9).map(Number), [hardware,locked,busy,editable,mode]=fields.slice(9,14).map(Number);
-  if(values.some((value,i)=>value<parameters[i].min||value>parameters[i].max)||hardware>63||locked>63||busy>1||editable>1||mode>8)return null;
+  if(values.some((value,i)=>value<parameters[i].min||value>parameters[i].max)||hardware>63||locked>63||busy>1||editable>1||mode>9)return null;
   if(!['ok','hardware','range','unavailable','locked','parameter','syntax'].includes(fields[14]))return null;
   return {values,hardware,locked,busy:Boolean(busy),editable:Boolean(editable),mode,result:fields[14]};
 }

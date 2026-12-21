@@ -8,6 +8,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 SCENARIOS = (
+    "sample_selector", "trim", "trim_during_speech", "trim_transport", "home_loop",
     "phrase_metadata", "phrase_long", "phrase_empty", "midi_controls", "midi_notes", "midi_retrigger", "midi_locks", "companion_controls", "companion_word", "bootsel", "bootsel_eject", "startup", "modes_pickup", "pickup_threshold", "live_modulation",
     "word_modulation", "chromatic_last", "presets", "bank_browser", "locks", "locked_sample",
     "edit", "format", "bank_priority", "retrigger", "edit_chord", "exclusive_modes", "delay_mode", "mode_switch_during_speech", "idle_display", "display_notices",

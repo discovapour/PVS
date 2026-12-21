@@ -103,6 +103,91 @@ static void draw_small_text(unsigned x, unsigned y, const char *text, unsigned m
     for (unsigned i = 0; i < max_chars && text[i]; ++i)
         draw_small_char(x + i * 6u, y, (unsigned char)text[i], on);
 }
+/* The bottom page changes independently of the waveform. A filled badge
+ * marks repeat, with a separate play/stop symbol for the actual transport. */
+static void transport(unsigned px, unsigned py, unsigned mx, unsigned my, bool playing, bool looping) {
+    static const uint8_t play[] = {0x7f,0x7f,0x3e,0x3e,0x1c,0x1c,0x08};
+    static const uint8_t stop[] = {0x7f,0x7f,0x7f,0x7f,0x7f,0x7f,0x7f};
+    static const uint16_t repeat[] = {
+        0x080, 0x180, 0x3fe, 0x181, 0x489, 0x40c, 0x3fe, 0x00c, 0x008
+    };
+    for (unsigned x = 0; x < 7; ++x)
+        for (unsigned y = 0; y < 7; ++y)
+            set_pixel(px+x, py+y, ((playing ? play[x] : stop[x]) >> y) & 1);
+    if (looping) {
+        for (unsigned y = 0; y < 9; ++y)
+            for (unsigned x = 0; x < 15; ++x)
+                set_pixel(mx+x, my+y, x < 2 || x >= 13 || !(repeat[y] & (1u << (x-2))));
+    } else {
+        /* One arrow running into an end bar. */
+        static const uint8_t once[] = {8,8,8,8,8,0x49,0x2a,0x1c,8,0,0x7f,0x7f};
+        for (unsigned x = 0; x < sizeof once; ++x)
+            for (unsigned y = 0; y < 7; ++y)
+                set_pixel(mx+2+x, my+1+y, (once[x] >> y) & 1);
+    }
+}
+
+void oled_home_transport(char key, bool playing, bool looping) {
+    if (splash_active) return;
+    draw_small_char(5, 1, key, true);
+    transport(4, 11, 112, 5, playing, looping);
+}
+
+void oled_trim(unsigned bank, char key, bool edit_end, uint16_t start, uint16_t end,
+               const uint8_t *peaks, bool playing, bool looping, bool marking, int playhead) {
+    if (splash_active) return;
+    inverted = false;
+    memset(frame, 0, sizeof frame);
+    char line[32];
+    draw_small_text(1, 1, marking ? "MARK" : "TRIM", 4, true);
+    snprintf(line, sizeof line, "%02u/%c", bank, key);
+    memset(frame + 30, 0xff, 29);
+    draw_small_text(33, 1, line, 4, false);
+    draw_small_text(edit_end ? 98 : 86, 1, edit_end ? "# END" : "* START", 7, true);
+    if (key == '-') {
+        draw_small_text(25, 28, "PLAY A PHRASE", 13, true);
+    } else {
+        unsigned left = start * 127u / 10000u;
+        unsigned right = (end * 127u + 9999u) / 10000u;
+        for (unsigned x = 0; x < 128; ++x) {
+            unsigned height = peaks ? (peaks[x] * 17u + 64u) / 128u : 0u;
+            bool inside = x >= left && x <= right;
+            for (unsigned y = 32-height; y <= 32+height; ++y)
+                if (inside || ((x+y) & 1u) == 0) set_pixel(x, y, true);
+        }
+        /* Clear a one-pixel gutter around both handles, then draw their stems.
+         * Opposite tabs stay distinguishable even at minimum slice width. */
+        for (unsigned y = 10; y <= 54; ++y) {
+            set_pixel(left-1, y, false); set_pixel(left+1, y, false);
+            set_pixel(right-1, y, false); set_pixel(right+1, y, false);
+            set_pixel(left, y, true); set_pixel(right, y, true);
+        }
+        for (unsigned i = 1; i <= 5; ++i) {
+            set_pixel(left+i, 10, true); set_pixel(right-i, 54, true);
+            if (!edit_end) set_pixel(left+i, 11, true);
+            else set_pixel(right-i, 53, true);
+        }
+        snprintf(line, sizeof line, "%c%u.%02u%%", edit_end ? ' ' : '>', start/100u, start%100u);
+        draw_small_text(0, 57, line, 9, true);
+        snprintf(line, sizeof line, "%c%u.%02u%%", edit_end ? '>' : ' ', end/100u, end%100u);
+        draw_small_text(80, 57, line, 8, true);
+        if (playing && playhead >= 0 && playhead < 128) {
+            /* A tiny pointer above an inverted line stays visible in both
+             * loud and silent sections. Leave the marker stems intact. */
+            unsigned x = (unsigned)playhead;
+            for (unsigned row = 0; row < 3; ++row)
+                for (unsigned i = 0; i < 5-2*row; ++i)
+                    set_pixel(x + row + i - 2, 12 + row, true);
+            if (x != left && x != right)
+                for (unsigned y = 15; y <= 51; ++y)
+                    frame[(y >> 3)*128 + x] ^= (uint8_t)(1u << (y & 7u));
+        }
+        transport(51, 57, 61, 55, playing, looping);
+    }
+    frame_dirty = true;
+    if (!online) bump_display_revision();
+}
+
 void oled_bank_list(unsigned bank, const char *const lines[12], unsigned count,
                     unsigned scroll_row, unsigned scroll_col) {
     if (splash_active) return;

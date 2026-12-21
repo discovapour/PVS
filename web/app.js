@@ -13,7 +13,7 @@ let wakeResolve=null;
 const pvsFilter={usbVendorId:0xcafe,usbProductId:0x4003};
 const keyLabels=[...'123456789*0#'];
 let phraseCache, phraseMetadata, queuedKey=null;
-const modes=['VOICE (SPEED/PITCH)','VOICE (MOUTH/THROAT)','SAMPLE','CHROMATIC','BANK','USB EDIT','FIRMWARE UPDATE','DELAY','DELAY FX'];
+const modes=['VOICE (SPEED/PITCH)','VOICE (MOUTH/THROAT)','SAMPLE','CHROMATIC','BANK','USB EDIT','FIRMWARE UPDATE','DELAY','DELAY FX','TRIM'];
 const rejection={hardware:'The physical knob has taken control. Switch hardware mode to edit this parameter here.',locked:'A phrase lock is controlling that parameter during playback.',unavailable:'Voice editing is unavailable during USB editing or a firmware update.',range:'That value is outside the hardware range.',parameter:'The firmware did not recognize this parameter.',syntax:'The firmware could not read this edit.'};
 const controlNodes=[], phraseNodes=[];
 let lastRenderedControlsKey='';

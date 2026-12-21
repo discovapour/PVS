@@ -52,6 +52,31 @@ static phrase_t last_phrase;
 static phrase_lock_t last_lock, active_lock;
 static bool have_last_phrase, phrase_active;
 static int last_button = -1;
+typedef struct { uint16_t start, end; } trim_t;
+static trim_t trims[12][12];
+static unsigned last_bank;
+static bool trim_mode, edit_end;
+enum trim_action { TRIM_IDLE, TRIM_ONCE, TRIM_LOOP, TRIM_MARK };
+static enum trim_action trim_request;
+static bool marking, mark_in_set;
+static uint16_t mark_in;
+static bool loop_active;
+static uint32_t trim_revision;
+static int reset_key = -1;
+static uint32_t reset_ms;
+static uint16_t fine_origin, fine_base;
+enum sample_page { PAGE_TRIM, PAGE_SAMPLE, PAGE_DELAY, PAGE_FX, PAGE_COUNT };
+static const char *const page_names[] = {"TRIM", "SAMPLE", "DELAY", "DELAY FX"};
+enum { DOUBLE_MS = 300, HOLD_MS = 200, PAGE_STEP = 8192 };
+static struct {
+    bool armed, pending, open;
+    uint32_t last_tap, pressed;
+    int anchor, page;
+} selector;
+
+static trim_t *current_trim(void) {
+    return have_last_phrase ? &trims[last_bank - 1][last_button] : NULL;
+}
 #define PITCH_RATIO_ONE (1u << 20)
 static uint32_t active_ratio_q20 = PITCH_RATIO_ONE;
 static int lock_button = -1, preset_button = -1;
@@ -160,7 +185,7 @@ static uint32_t notice_started, notice_duration, notice_id;
 static bool notice_active;
 typedef struct {
     bool valid;
-    uint8_t kind; /* 0=params, 1=usb_edit, 2=notice, 3=bank */
+    uint8_t kind; /* 0=params, 1=usb_edit, 2=notice, 3=bank, 4=selector, 5=trim */
     const char *mode;
     uint32_t param1;
     uint32_t param2;
@@ -204,7 +229,7 @@ static void display_task_run(bool force) {
     uint32_t now = time_us_32();
     if (force || (uint32_t)(now - last_update) >= 50000u) {
         last_update = now;
-        if ((!sam_pvs_is_busy() || sam_pvs_in_tail()) && !storage_edit_active()) update_pots(false);
+        if ((!sam_pvs_is_busy() || sam_pvs_in_tail() || trim_mode) && !storage_edit_active()) update_pots(false);
         if (oled_splash_active()) {
             display_cache.valid = false;
         } else if (storage_edit_active()) {
@@ -213,10 +238,35 @@ static void display_task_run(bool force) {
                 oled_message("USB EDIT","SAVE FILES","EJECT FILES");
                 display_cache = (display_cache_t){.valid = true, .kind = 1};
             }
+        } else if (selector.open) {
+            if (!display_cache.valid || display_cache.kind != 4 ||
+                display_cache.param1 != (unsigned)selector.page) {
+                oled_message("SELECT", page_names[selector.page], "RELEASE B");
+                display_cache = (display_cache_t){.valid=true, .kind=4, .param1=selector.page};
+            }
         } else if (notice_active && (uint32_t)(now-notice_started) < notice_duration) {
             if (!display_cache.valid || display_cache.kind != 2 || display_cache.revision != notice_id) {
                 oled_notice(notice_top,notice_middle);
                 display_cache = (display_cache_t){.valid = true, .kind = 2, .revision = notice_id};
+            }
+        } else if (trim_mode) {
+            trim_t *t = current_trim();
+            unsigned cursor = 0; /* Zero hides the cursor, 1..128 are display columns. */
+            if (phrase_active && t && !sam_pvs_in_tail() && sam_pvs_waveform()) {
+                uint16_t pos = sam_pvs_play_position();
+                if (!marking) {
+                    if (pos < t->start) pos = t->start;
+                    if (pos > t->end) pos = t->end;
+                }
+                cursor = 1u + pos*127u / SAM_TRIM_FULL;
+            }
+            if (!display_cache.valid || display_cache.kind != 5 || display_cache.revision != trim_revision ||
+                display_cache.param1 != cursor) {
+                oled_trim(t ? last_bank : bank, t ? keypad_label((unsigned)last_button) : '-',
+                          marking ? mark_in_set : edit_end, marking ? mark_in : t ? t->start : 0,
+                          !marking && t ? t->end : SAM_TRIM_FULL, sam_pvs_waveform(),
+                          phrase_active, loop_active, marking, (int)cursor-1);
+                display_cache = (display_cache_t){.valid=true, .kind=5, .revision=trim_revision, .param1=cursor};
             }
         } else if (bank_mode) {
             notice_active = false;
@@ -241,6 +291,7 @@ static void display_task_run(bool force) {
             const char *mode = delay_fx_mode ? "DELAY FX" : delay_mode ? "DELAY" :
                 sample_mode ? "SAMPLE" : pitch_mode ? "CHROMATIC" : "VOICE";
             uint32_t page = voice_mode ? 1u : 0u;
+            if (have_last_phrase) page |= (trim_revision << 1);
             uint32_t p1 = delay_fx_mode ? delay_mix : delay_mode ? delay_ms :
                 sample_mode ? voice.sample_rate : voice_mode ? voice.mouth : voice.speed;
             uint32_t p2 = delay_fx_mode ? delay_bits : delay_mode ? delay_feedback :
@@ -265,7 +316,10 @@ static void display_task_run(bool force) {
                     snprintf(first,sizeof first,"SPEED %03u",voice.speed);
                     snprintf(second,sizeof second,"PITCH %03u",voice.pitch);
                 }
-                oled_show(mode,first,second);
+                /* Leave room on both sides for the key and transport. */
+                oled_show(pitch_mode && have_last_phrase ? "CHROMA" : mode,first,second);
+                if (have_last_phrase)
+                    oled_home_transport(keypad_label((unsigned)last_button), phrase_active, loop_active);
                 display_cache = (display_cache_t){
                     .valid = true, .kind = 0, .mode = mode, .param1 = p1, .param2 = p2, .revision = page
                 };
@@ -286,7 +340,8 @@ static void print_voice(void) {
 static void update_leds(void) {
     ws2812_clear();
     for (unsigned i = 0; i < 2; ++i) {
-        if (sample_mode) ws2812_set(i, 0, 0, 255);
+        if (trim_mode) ws2812_set(i, 0, 200, 100);
+        else if (sample_mode) ws2812_set(i, 0, 0, 255);
         else if (delay_mode) ws2812_set(i, 180, 0, 255);
         else if (delay_fx_mode) ws2812_set(i, 0, 220, 255);
         if (bank_mode) ws2812_set(i + 2, 0, 255, 0);
@@ -301,8 +356,14 @@ static void update_contexts(bool force) {
         bank_mode ? POT_BANK_PAN : delay_fx_mode ? POT_DELAY_MIX : delay_mode ? POT_DELAY_TIME : sample_mode ? POT_RATE : voice_mode ? POT_MOUTH : POT_SPEED,
         bank_mode ? POT_BANK_SCROLL : delay_fx_mode ? POT_DELAY_BITS : delay_mode ? POT_DELAY_FEEDBACK : pitch_mode ? POT_CHROMATIC : sample_mode ? POT_BITS : voice_mode ? POT_THROAT : POT_PITCH
     };
+    if (trim_mode || selector.pending) contexts[0] = contexts[1] = POT_UNASSIGNED;
     uint16_t raw[2];
     pots_read(&raw[0], &raw[1]);
+    if (trim_mode && force) {
+        trim_t *t = current_trim();
+        fine_origin = raw[1];
+        fine_base = t ? (edit_end ? t->end : t->start) : 0;
+    }
     for (unsigned i = 0; i < 2; ++i) {
         if (force || contexts[i] != pickup[i].context) {
             pickup[i] = (pickup_t){contexts[i], raw[i], false};
@@ -352,8 +413,39 @@ static void effective_voice(void) {
     sam_pvs_set_voice(&effective);
 }
 
+static void update_trim(const uint16_t raw[2]) {
+    trim_t *t = current_trim();
+    if (!t || marking) return;
+    uint16_t *point = edit_end ? &t->end : &t->start;
+    int low = edit_end ? t->start + 1 : 0;
+    int high = edit_end ? (int)SAM_TRIM_FULL : t->end - 1;
+    int next = *point;
+    /* Ignore ADC jitter after coarse pickup so it cannot undo fine edits. */
+    if (pot_moved(0, raw[0]) && (abs((int)raw[0] - pickup[0].reference) >= 128 ||
+        ((raw[0] == 0 || raw[0] == 65535) && raw[0] != pickup[0].reference))) {
+        next = map_raw(raw[0], SAM_TRIM_FULL, 0);
+        pickup[0].reference = raw[0];
+        pickup[1] = (pickup_t){POT_UNASSIGNED, raw[1], false};
+        fine_origin = raw[1];
+        fine_base = (uint16_t)(next < low ? low : next > high ? high : next);
+    } else if (pot_moved(1, raw[1])) {
+        /* Two percentage points over the full travel, relative to pickup. */
+        next = fine_base + ((int)fine_origin - raw[1]) * 200 / 65535;
+    }
+    next = next < low ? low : next > high ? high : next;
+    if (*point != next) { *point = (uint16_t)next; ++trim_revision; }
+}
+
 static void update_pots(bool announce) {
     uint16_t raw[2];
+    if (selector.pending || trim_mode) {
+        if (!selector.pending) {
+            pots_read(&raw[0], &raw[1]);
+            update_trim(raw);
+        }
+        if (announce || !sam_pvs_is_busy()) effective_voice();
+        return;
+    }
     sam_voice_t old = voice;
     uint16_t old_delay_ms = delay_ms;
     uint8_t old_delay_fb = delay_feedback;
@@ -420,7 +512,7 @@ void pvs_controls_read(pvs_controls_t *state) {
         .busy = sam_pvs_is_busy(),
         .editable = initialized && !storage_edit_active() && !boot_request && !button_edit,
         .mode = storage_edit_active() ? 5 : boot_request ? 6 : bank_mode ? 4 :
-                delay_fx_mode ? 8 : delay_mode ? 7 : pitch_mode ? 3 :
+                trim_mode ? 9 : delay_fx_mode ? 8 : delay_mode ? 7 : pitch_mode ? 3 :
                 sample_mode ? 2 : voice_mode ? 1 : 0};
     uint16_t raw[2];
     pots_read(&raw[0], &raw[1]);
@@ -543,33 +635,152 @@ bool pvs_phrase_chunk(unsigned key, unsigned chunk, pvs_phrase_chunk_t *out) {
     return true;
 }
 
-static void apply_mode_tap(unsigned i) {
+static void stop_trim(void) {
+    trim_request = TRIM_IDLE;
+    if (loop_active || marking) {
+        sam_pvs_stop();
+        sam_pvs_clear_delay();
+    }
+}
+
+static void select_page(enum sample_page page) {
+    stop_trim();
+    voice_mode = pitch_mode = bank_mode = false;
+    sample_mode = page == PAGE_SAMPLE;
+    delay_mode = page == PAGE_DELAY;
+    delay_fx_mode = page == PAGE_FX;
+    trim_mode = page == PAGE_TRIM;
+    edit_end = false;
+    reset_key = -1;
+    notice_active = false;
+    ++trim_revision;
+    printf("%s MODE ON\n", page_names[page]);
+}
+
+static void request_transport(enum trim_action action) {
+    trim_request = have_last_phrase ? action : TRIM_IDLE;
+    reset_key = -1;
+    notice_active = false;
+    if (sam_pvs_is_busy()) sam_pvs_stop();
+    if (loop_active || marking) sam_pvs_clear_delay();
+}
+
+/* Handle the second edge of A+B in either order, including a single scan.
+ * Consume both mode taps before the selector or lock handlers see them. */
+static void sample_keys(matrix_state_t *event) {
+    const uint16_t b = 1u << 13;
+    const uint16_t loop_keys = (1u << 12) | b;
+    if ((event->down & 0xf000u) == loop_keys && (event->pressed & loop_keys) &&
+        lock_button < 0 && preset_button < 0) {
+        bool selecting = selector.pending;
+        selector.armed = selector.pending = selector.open = false;
+        if (selecting) update_contexts(true);
+        modifier_down[0] = modifier_down[1] = false;
+        modifier_used[0] = modifier_used[1] = true;
+        event->pressed &= (uint16_t)~loop_keys;
+        if (!bank_mode) request_transport(loop_active ? TRIM_IDLE : TRIM_LOOP);
+        return;
+    }
+    if (event->pressed & ~b) {
+        selector.armed = false;
+        if (selector.pending) {
+            selector.pending = selector.open = false;
+            update_contexts(true);
+        }
+    }
+    if (event->pressed == b && selector.armed && !(event->down & 0xf000u & ~b) &&
+        (uint32_t)(event->time_ms - selector.last_tap) <= DOUBLE_MS) {
+        selector.pending = true;
+        selector.armed = false;
+        selector.pressed = event->time_ms;
+        selector.page = PAGE_TRIM;
+        update_contexts(true);
+        selector.anchor = pickup[0].reference;
+    }
+    if (selector.pending) {
+        uint16_t red, blue;
+        pots_read(&red, &blue);
+        if ((uint32_t)(event->time_ms - selector.pressed) >= HOLD_MS ||
+            abs(selector.anchor - red) >= PAGE_STEP) selector.open = true;
+        while (abs(selector.anchor - red) >= PAGE_STEP) {
+            int step = selector.anchor > red ? 1 : -1;
+            selector.page = (selector.page + step + PAGE_COUNT) % PAGE_COUNT;
+            selector.anchor -= step * PAGE_STEP;
+        }
+        if (event->released & b) {
+            if (selector.open) {
+                select_page(selector.page);
+                event->released &= (uint16_t)~b;
+                modifier_down[1] = false;
+                update_leds();
+            }
+            selector.pending = selector.open = false;
+            update_contexts(true);
+        }
+    }
+    if (!trim_mode || (event->down & 0xf000u) || modifier_down[0] || modifier_down[1] ||
+        modifier_down[2] || modifier_down[3] || lock_button >= 0 || preset_button >= 0) return;
+    const uint16_t once = 1u << 10;
+    if (event->pressed & once) {
+        event->pressed &= (uint16_t)~once;
+        request_transport(TRIM_ONCE);
+        return;
+    }
+    const uint16_t endpoints = (1u << 9) | (1u << 11);
+    if (!(event->pressed & endpoints)) return;
+    edit_end = (event->pressed & (1u << 11)) != 0;
+    event->pressed &= (uint16_t)~endpoints;
+    trim_t *t = current_trim();
+    if (t && (event->down & endpoints) == endpoints) {
+        /* Audition the full phrase. A second chord cancels the audition. */
+        request_transport(marking ? TRIM_IDLE : TRIM_MARK);
+        return;
+    }
+    if (marking && t) {
+        uint16_t pos = sam_pvs_play_position();
+        if (!edit_end && pos < SAM_TRIM_FULL) {
+            mark_in = pos;
+            mark_in_set = true;
+        } else if (edit_end && pos > mark_in) {
+            *t = (trim_t){mark_in, pos};
+            sam_pvs_stop();
+        }
+        ++trim_revision;
+        return;
+    }
+    if (t && reset_key == (int)edit_end && (uint32_t)(event->time_ms - reset_ms) <= DOUBLE_MS) {
+        if (edit_end) t->end = SAM_TRIM_FULL;
+        else t->start = 0;
+        reset_key = -1;
+    } else {
+        reset_key = (int)edit_end;
+        reset_ms = event->time_ms;
+    }
+    notice_active = false;
+    ++trim_revision;
+    update_contexts(true);
+}
+
+static void apply_mode_tap(unsigned i, uint32_t now) {
+    if (trim_mode || loop_active) stop_trim();
+    selector.armed = i == 1;
+    selector.last_tap = now;
+    if (i == 1) {
+        select_page(sample_mode ? PAGE_DELAY : delay_mode ? PAGE_FX : PAGE_SAMPLE);
+        return;
+    }
     bool *modes[] = {&voice_mode, &sample_mode, &pitch_mode, &bank_mode};
     const char *names[] = {"VOICE", "SAMPLE", "PITCH", "BANK"};
     if (i == 0) {
-        bool on_voice_speed_pitch = !sample_mode && !delay_mode && !delay_fx_mode &&
+        bool on_voice_speed_pitch = !trim_mode && !sample_mode && !delay_mode && !delay_fx_mode &&
                                     !bank_mode && !pitch_mode && !voice_mode;
         sample_mode = delay_mode = delay_fx_mode = bank_mode = pitch_mode = voice_mode = false;
+        trim_mode = false;
         voice_mode = on_voice_speed_pitch;
         printf("VOICE MODE %s\n", voice_mode ? "ON" : "OFF");
         return;
     }
-    if (i == 1) {
-        if (sample_mode) {
-            sample_mode = delay_fx_mode = bank_mode = pitch_mode = voice_mode = false;
-            delay_mode = true;
-            printf("DELAY MODE ON\n");
-        } else if (delay_mode) {
-            sample_mode = delay_mode = bank_mode = pitch_mode = voice_mode = false;
-            delay_fx_mode = true;
-            printf("DELAY FX MODE ON\n");
-        } else {
-            sample_mode = delay_mode = delay_fx_mode = bank_mode = pitch_mode = voice_mode = false;
-            sample_mode = true;
-            printf("SAMPLE MODE ON\n");
-        }
-        return;
-    }
+    trim_mode = false;
     bool enable = !*modes[i];
     sample_mode = delay_mode = delay_fx_mode = bank_mode = pitch_mode = voice_mode = false;
     *modes[i] = enable;
@@ -591,6 +802,7 @@ static void speech_service(void *unused) {
     if (deferred_count < DEFERRED_EVENTS) {
         matrix_state_t event = matrix_scan();
         if (!edit_chord(event)) {
+            sample_keys(&event);
             bool clear_locks_chord = modifier_down[3] && (event.pressed & (1u << 13));
             for (unsigned i = 0; i < 4; ++i) {
                 uint16_t bit = (uint16_t)(1u << (12u + i));
@@ -612,7 +824,7 @@ static void speech_service(void *unused) {
                     else if (modifier_down[1]) modifier_used[1] = true;
                     else if (modifier_down[2]) modifier_used[2] = true;
                     else if (modifier_down[0]) modifier_used[0] = true;
-                    if (sam_pvs_in_tail()) sam_pvs_stop();
+                    if (loop_active || marking || sam_pvs_in_tail()) sam_pvs_stop();
                 } else if (bank_mode) {
                     sam_pvs_stop();
                 } else if (playing_button >= 0) {
@@ -631,7 +843,7 @@ static void speech_service(void *unused) {
                 uint16_t bit = (uint16_t)(1u << (12u + i));
                 if (!(event.released & bit)) continue;
                 if (!modifier_used[i]) {
-                    apply_mode_tap(i);
+                    apply_mode_tap(i, event.time_ms);
                     changed_mode = true;
                     modifier_down[i] = false;
                     event.released &= (uint16_t)~bit;
@@ -640,6 +852,10 @@ static void speech_service(void *unused) {
                     event.released &= (uint16_t)~bit;
                 }
             }
+            /* A continuous loop cannot wait for the normal phrase end to
+             * drain unmodified pad releases. Retain releases used by chords. */
+            if ((loop_active || marking) && !any_mod_down && lock_button < 0 && preset_button < 0)
+                event.released &= 0xf000u;
             if (event.pressed || event.released) {
                 deferred[(deferred_read + deferred_count) % DEFERRED_EVENTS] = event;
                 ++deferred_count;
@@ -652,10 +868,14 @@ static void speech_service(void *unused) {
     }
     ws2812_task();
     storage_console_service();
+    if ((loop_active || marking) && storage_edit_requested()) {
+        button_edit = true;
+        stop_trim();
+    }
     uint32_t target = voice.sample_rate;
     if (phrase_active && (active_lock.flags & LOCK_SAMPLE)) {
         target = active_lock.voice.sample_rate;
-    } else if (sample_mode) {
+    } else if (sample_mode && !selector.pending) {
         uint16_t raw1, raw2;
         pots_read(&raw1, &raw2);
         if (pot_moved(0, raw1)) {
@@ -664,7 +884,7 @@ static void speech_service(void *unused) {
         }
     }
     sam_pvs_set_live_rate(target);
-    if (delay_mode) {
+    if (delay_mode && !selector.pending) {
         uint16_t raw1, raw2;
         pots_read(&raw1, &raw2);
         bool changed = false;
@@ -677,7 +897,7 @@ static void speech_service(void *unused) {
             if (next_fb != delay_feedback) { delay_feedback = next_fb; changed = true; }
         }
         if (changed) sam_pvs_set_delay(delay_ms, delay_feedback);
-    } else if (delay_fx_mode) {
+    } else if (delay_fx_mode && !selector.pending) {
         uint16_t raw1, raw2;
         pots_read(&raw1, &raw2);
         bool changed = false;
@@ -793,11 +1013,23 @@ static void clear_lock(void) {
     lock_cleared = true;
 }
 
-static void speak_phrase(unsigned button, bool from_midi) {
+static bool next_slice(uint16_t *start, uint16_t *end) {
+    if (!loop_active || button_edit || boot_request) return false;
+    *start = current_trim()->start;
+    *end = current_trim()->end;
+    return true;
+}
+
+static void speak_phrase(unsigned button, bool from_midi, enum trim_action action) {
     /* Restart only after the renderer unwinds; never recurse into SAM. */
     for (;;) {
         requested_button = -1;
-        if (pitch_mode && !from_midi) {
+        if (action != TRIM_IDLE) {
+            /* Replay the remembered phrase even if the bank has since changed. */
+            if (!have_last_phrase || bank_mode) return;
+            button = (unsigned)last_button;
+            active_ratio_q20 = PITCH_RATIO_ONE;
+        } else if (pitch_mode && !from_midi) {
             if (!have_last_phrase) {
                 printf("No previous phrase\n");
                 return;
@@ -812,8 +1044,12 @@ static void speak_phrase(unsigned button, bool from_midi) {
             }
             last_phrase = phrases.item[button];
             last_lock = locks[button];
+            bool changed_target = !have_last_phrase || last_bank != bank || last_button != (int)button;
             last_button = (int)button;
+            last_bank = bank;
             have_last_phrase = true;
+            reset_key = -1;
+            if (trim_mode && changed_target) update_contexts(true);
             active_ratio_q20 = PITCH_RATIO_ONE;
         }
         active_lock = last_lock;
@@ -821,14 +1057,39 @@ static void speak_phrase(unsigned button, bool from_midi) {
         printf("%c: %s (locks:%u)\n", keypad_label((unsigned)last_button), last_phrase.text, active_lock.flags);
         bool ok;
         playing_button = (int)button;
-        ok = last_phrase.kind == PHRASE_PHONETIC ? sam_pvs_say_phonetic(last_phrase.text) : sam_pvs_say(last_phrase.text);
+        effective_voice();
+        trim_t bounds = *current_trim();
+        loop_active = action == TRIM_LOOP;
+        marking = action == TRIM_MARK;
+        mark_in_set = false;
+        mark_in = 0;
+        ++trim_revision;
+        bool phonetic = last_phrase.kind == PHRASE_PHONETIC;
+        if (marking)
+            ok = sam_pvs_loop(last_phrase.text, phonetic, 0, SAM_TRIM_FULL, next_slice);
+        else if (loop_active)
+            ok = sam_pvs_loop(last_phrase.text, phonetic, bounds.start, bounds.end, next_slice);
+        else
+            ok = sam_pvs_play(last_phrase.text, phonetic, bounds.start, bounds.end);
+        loop_active = false;
+        if (marking) {
+            marking = false;
+            if (trim_mode) update_contexts(true);
+        }
+        ++trim_revision;
         playing_button = -1;
         phrase_active = false;
         active_ratio_q20 = PITCH_RATIO_ONE;
         sam_pvs_set_voice(&voice);
         if (requested_button >= 0 && !button_edit && !boot_request) {
+            trim_request = action = TRIM_IDLE;
             button = (unsigned)requested_button;
             from_midi = requested_midi;
+            continue;
+        }
+        if (trim_request != TRIM_IDLE && !bank_mode && !button_edit && !boot_request) {
+            action = trim_request;
+            trim_request = TRIM_IDLE;
             continue;
         }
         if (!ok) printf("Speech rejected or interrupted\n");
@@ -865,6 +1126,10 @@ void pvs_print_status(void) {
            storage_edit_active() ? "USB EDIT" : storage_is_ready() ? "mounted" : "factory fallback");
     printf("Keypad: A=Voice(Speed/Pitch<->Mouth/Throat) B=Sample/Delay/DelayFX C=Chromatic D=Bank/preset; A+D=USB edit; B+C=BOOTSEL\n");
     print_voice();
+    trim_t *t = current_trim();
+    if (t) printf("Trim bank%u key%c: %u..%u / 10000 %s\n", last_bank,
+                  keypad_label((unsigned)last_button), t->start, t->end,
+                  loop_active ? "LOOP" : marking ? "MARK" : phrase_active ? "ONE SHOT" : "STOP");
     printf("Delay:%ums Fdbk:%u%% Mix:%u%% Bits:%u LPF\n",
            (unsigned)delay_ms, (unsigned)delay_feedback,
            (unsigned)delay_mix, (unsigned)delay_bits);
@@ -881,6 +1146,8 @@ void pvs_print_status(void) {
 }
 
 void pvs_init(void) {
+    for (unsigned i = 0; i < 12; ++i)
+        for (unsigned j = 0; j < 12; ++j) trims[i][j] = (trim_t){0, SAM_TRIM_FULL};
     sam_pvs_init();
     matrix_init();
     pots_init();
@@ -899,6 +1166,7 @@ void pvs_init(void) {
     update_leds();
     pvs_print_status();
     printf("A voice (speed/pitch <-> mouth/throat); B sample->delay->delayfx; C chromatic; D bank browser / hold+phrase key presets\n"
+           "Tap B then hold B: pot1 selects Trim/Sample/Delay/Delay FX. A+B loop. Trim: * start, # end, 0 once, *+# mark.\n"
            "Hold B/C/A + phrase: release stores sample/pitch/voice lock; hold2s clears\n"
            "Hold D + phrase: release loads preset; hold2s stores. Hold D + B clears bank locks.\n"
            "A+D: USB edit; B+C or serial bootsel: firmware update. Repress playing phrase to restart.\n");
@@ -931,11 +1199,13 @@ void pvs_task(void) {
     if (!sam_pvs_is_busy() && (button_edit || serial_edit)) {
         button_edit = false;
         if (storage_begin_edit()) {
+            stop_trim();
             deferred_count = deferred_read = 0;
             reset_lock_combo();
             preset_button = -1;
             preset_stored = false;
             bank_mode = false;
+            selector.armed = selector.pending = selector.open = trim_mode = false;
             delay_mode = false;
             delay_fx_mode = false;
             sam_pvs_clear_delay();
@@ -955,7 +1225,7 @@ void pvs_task(void) {
     if (midi_button >= 0) {
         unsigned button = (unsigned)midi_button;
         midi_button = -1;
-        speak_phrase(button, true);
+        speak_phrase(button, true, TRIM_IDLE);
     }
     matrix_state_t state;
     if (deferred_count) {
@@ -964,6 +1234,7 @@ void pvs_task(void) {
         --deferred_count;
     } else state = matrix_scan();
     if (edit_chord(state)) return;
+    sample_keys(&state);
     uint32_t now = state.time_ms;
     for (unsigned i = 0; i < 4; ++i) {
         if (state.pressed & (1u << (12u + i))) {
@@ -1037,7 +1308,7 @@ void pvs_task(void) {
     bool changed_mode = false;
     for (unsigned i = 0; i < 4; ++i) {
         if (!(state.released & (1u << (12u + i))) || modifier_used[i]) continue;
-        apply_mode_tap(i);
+        apply_mode_tap(i, now);
         changed_mode = true;
     }
     if (changed_mode) {
@@ -1061,7 +1332,13 @@ void pvs_task(void) {
         return;
     }
     if (!modifier) {
+        if (trim_request != TRIM_IDLE) {
+            enum trim_action action = trim_request;
+            trim_request = TRIM_IDLE;
+            speak_phrase((unsigned)last_button, false, action);
+            return;
+        }
         for (unsigned button = 0; button < 12; ++button)
-            if (state.pressed & (1u << button)) speak_phrase(button, false);
+            if (state.pressed & (1u << button)) speak_phrase(button, false, TRIM_IDLE);
     }
 }

@@ -61,11 +61,16 @@ The keypad uses the printed labels shown below:
 
 | Action | Behavior |
 | --- | --- |
-| keys 1–9, *, 0, # | Speak the assigned phrase |
+| keys 1–9, *, 0, # | Speak the assigned phrase. In Trim, the bottom row controls the last phrase. |
+| Press A + B together | Start or stop looping the last phrase between its markers on any performance page, including Trim. |
 | Tap A | Cycle Voice pages (heading `VOICE`): Speed / Pitch ↔ Mouth / Throat |
 | Tap B | Cycle Sample → Delay → Delay FX → Sample. Sample: pot 1 rate (direction reversed), pot 2 bit depth. Delay: pot 1 time (0–1000 ms, 0 = off), pot 2 low-pass feedback (0–120%, self-oscillates above 100%). Delay FX: pot 1 delay mix (0–100%), pot 2 delay bit depth (1–8 bit) |
 | Press A + D together | Stop speech and mount the USB editing drive; eject to resume |
-| Press a phrase key during playback | Stop the current phrase and start the selected phrase from the beginning |
+| Tap B, then hold B on the second press | Start on Trim. Turn pot 1 to browse Trim → Sample → Delay → Delay FX. Release B to open the page. |
+| In Trim, tap * or # | Edit Start or End for the last phrase. Double-tap the same key to reset that endpoint. |
+| In Trim, tap 0 | Play the cut once, even when a loop is running. |
+| In Trim, press * + # together | Audition the whole phrase in Mark. Release both keys, tap * at the start and # at the end. |
+| Press a phrase key during playback | Stop the current phrase and play the selected phrase once from its start marker. |
 | Tap D | Enter or exit Bank Mode (compact OLED phrase list: keys 1–9, *, 0, # load banks 1–12; pot 2 scrolls rows; pot 1 pans long phrases) |
 | Hold D + keys 1–9, *, 0, # (release <2 s) | Recall preset, speak confirmation |
 | Hold D + keys 1–9, *, 0, # (hold ≥2 s) | Store current voice to preset, speak confirmation |
@@ -87,6 +92,53 @@ LED pairs are sample blue / delay purple / delay fx cyan (1–2), bank green (3�
 (5–6), and voice white (7–8). Default voice is speed 72, pitch 96, mouth 128,
 throat 128, 22050 Hz, 8 bits, delay off (0 ms, 50% feedback, 50% mix, 8-bit delay, low-pass
 filtered feedback). The supplied factory startup file selects bank 3 and preset 1.
+
+## Trimming a phrase
+
+Play a phrase. Tap B, press B again within 300 ms, and hold the second press
+for 200 ms. The selector starts on **Trim** regardless of knob position.
+Release B to enter Trim, or turn the red knob while holding B to choose a
+different page. Clockwise advances one page per eighth of a turn of the
+pot's range. Turning the other way reverses the order. Two short taps
+still advance two pages when you leave the knob alone.
+
+The OLED shows the bank and key, the dry waveform, and two percentage
+positions. The solid section plays. The dotted parts are skipped.
+In Trim, a small triangle and a vertical line follow the dry audio once
+the waveform is available. The line reverses colour over the waveform,
+wraps back to Start on each loop and disappears when playback stops.
+The display samples the playhead every 50 ms. Very short loops can pass
+several times between updates.
+
+1. Tap `*` for Start or `#` for End. The arrow marks the active value.
+2. Use red for the full range. Blue adjusts the point relative to its
+   current position, with two percentage points across the knob's travel.
+   Turn clockwise to move right. The handles cannot cross.
+3. Tap `0` to hear the edit once. Changes apply on the next loop pass or
+   trigger, including MIDI and chromatic playback. Delay tails can continue
+   beyond the dry end point. After a voice change, a trimmed phrase may need
+   a silent measurement pass before playback.
+4. Double-tap `*` to restore the start or `#` to restore the end. Tap B
+   once to return to Sample. To edit phrase 10, 11 or 12, play it outside
+   Trim and then enter Trim.
+
+**Loop** works from Voice, Sample, Delay, Delay FX, Chromatic and Trim.
+Press A and B together in either order to start repeating the last cut.
+Press them together again to stop immediately. Holding both counts once.
+Playing another phrase or changing pages ends the loop. The small square
+means stopped and the triangle means playing. The arrow ending at a bar
+means one-shot. The highlighted pair of arrows means Loop is running.
+
+**Mark** lets you cut by ear. In Trim, press `*` and `#` together, then
+release both. Follow the moving line as the full phrase plays. Tap `*`
+to set the start, release it, then tap `#` to save the end. You can skip
+the first tap to start at zero. If the phrase finishes without an end tap,
+the original cut stays intact. Refine the cut with the knobs and tap `0`
+to check it.
+
+The instrument remembers a separate range for every bank and key in RAM
+until power-off. No phrase file, preset or lock is rewritten. The browser
+companion recognizes Trim as mode 9 and mirrors the same OLED.
 
 ## Editable files over USB
 

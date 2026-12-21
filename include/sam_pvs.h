@@ -12,6 +12,17 @@ void sam_pvs_set_service_callback(void (*callback)(void *), void *context);
 void sam_pvs_set_word_callback(void (*callback)(void *), void *context);
 bool sam_pvs_say(const char *text);
 bool sam_pvs_say_phonetic(const char *phonemes);
+/* Phrase bounds are hundredths of a percent, with an exclusive end. */
+#define SAM_TRIM_FULL 10000u
+bool sam_pvs_play(const char *text, bool phonetic, uint16_t start, uint16_t end);
+/* Called at the end of each pass. Return false to finish and drain audio. */
+typedef bool (*sam_repeat_fn)(uint16_t *start, uint16_t *end);
+bool sam_pvs_loop(const char *text, bool phonetic, uint16_t start, uint16_t end,
+                  sam_repeat_fn next_pass);
+/* Audible position on the full waveform, in hundredths of a percent. */
+uint16_t sam_pvs_play_position(void);
+/* 128 peak amplitudes from the last complete dry phrase, or NULL. */
+const uint8_t *sam_pvs_waveform(void);
 bool sam_pvs_is_busy(void);
 bool sam_pvs_in_tail(void);
 void sam_pvs_stop(void);

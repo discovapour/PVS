@@ -41,6 +41,11 @@ class ReferenceTests(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
+        if hasattr(C, 'windll'):
+            # Windows keeps the DLL file locked until the loader releases it.
+            from _ctypes import FreeLibrary
+            FreeLibrary(cls.lib._handle)
+            del cls.lib
         cls.temp.cleanup()
 
     def recite(self, text):
