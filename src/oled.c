@@ -134,7 +134,7 @@ void oled_home_transport(char key, bool playing, bool looping) {
 }
 
 void oled_trim(unsigned bank, char key, bool edit_end, uint16_t start, uint16_t end,
-               const uint8_t *peaks, bool playing, bool looping, bool marking, int playhead) {
+               const uint8_t *peaks, bool playing, bool looping, bool marking, int playhead, bool zero_cross) {
     if (splash_active) return;
     inverted = false;
     memset(frame, 0, sizeof frame);
@@ -143,6 +143,8 @@ void oled_trim(unsigned bank, char key, bool edit_end, uint16_t start, uint16_t 
     snprintf(line, sizeof line, "%02u/%c", bank, key);
     memset(frame + 30, 0xff, 29);
     draw_small_text(33, 1, line, 4, false);
+    if (zero_cross) memset(frame + 64, 0xff, 16);
+    draw_small_text(67, 1, "ZC", 2, !zero_cross);
     draw_small_text(edit_end ? 98 : 86, 1, edit_end ? "# END" : "* START", 7, true);
     if (key == '-') {
         draw_small_text(25, 28, "PLAY A PHRASE", 13, true);

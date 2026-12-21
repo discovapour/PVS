@@ -75,6 +75,11 @@ PIO FIFO buffering; hardware testing must confirm continuity at 88200 Hz.
    follows playback, wraps at End, leaves both handles intact and disappears
    on stop. Change the rate and repeat at 8 kHz and 88.2 kHz. Listen for
    dropouts and check the OLED error counter after several passes.
+9. In Trim, check that ZC starts highlighted. Set two internal markers,
+   toggle A+C in each order and hold it. Verify one toggle per chord,
+   repeatable manual positions with ZC off and no page or lock change.
+   Compare a loop, a one-shot, a marked slice and a streamed phrase.
+   Confirm A+B still controls looping and A/C still work separately.
 
 ## Matrix and LEDs
 

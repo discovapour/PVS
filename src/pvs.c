@@ -55,7 +55,7 @@ static int last_button = -1;
 typedef struct { uint16_t start, end; } trim_t;
 static trim_t trims[12][12];
 static unsigned last_bank;
-static bool trim_mode, edit_end;
+static bool trim_mode, edit_end, zero_cross = true;
 enum trim_action { TRIM_IDLE, TRIM_ONCE, TRIM_LOOP, TRIM_MARK };
 static enum trim_action trim_request;
 static bool marking, mark_in_set;
@@ -251,22 +251,26 @@ static void display_task_run(bool force) {
             }
         } else if (trim_mode) {
             trim_t *t = current_trim();
+            trim_t shown = t ? *t : (trim_t){0, SAM_TRIM_FULL};
+            if (marking) shown = (trim_t){mark_in, SAM_TRIM_FULL};
+            else if (t) sam_pvs_trim_display(&shown.start, &shown.end);
+            uint32_t bounds = ((uint32_t)shown.start << 16) | shown.end;
             unsigned cursor = 0; /* Zero hides the cursor, 1..128 are display columns. */
             if (phrase_active && t && !sam_pvs_in_tail() && sam_pvs_waveform()) {
                 uint16_t pos = sam_pvs_play_position();
                 if (!marking) {
-                    if (pos < t->start) pos = t->start;
-                    if (pos > t->end) pos = t->end;
+                    if (pos < shown.start) pos = shown.start;
+                    if (pos > shown.end) pos = shown.end;
                 }
                 cursor = 1u + pos*127u / SAM_TRIM_FULL;
             }
             if (!display_cache.valid || display_cache.kind != 5 || display_cache.revision != trim_revision ||
-                display_cache.param1 != cursor) {
+                display_cache.param1 != cursor || display_cache.param2 != bounds) {
                 oled_trim(t ? last_bank : bank, t ? keypad_label((unsigned)last_button) : '-',
-                          marking ? mark_in_set : edit_end, marking ? mark_in : t ? t->start : 0,
-                          !marking && t ? t->end : SAM_TRIM_FULL, sam_pvs_waveform(),
-                          phrase_active, loop_active, marking, (int)cursor-1);
-                display_cache = (display_cache_t){.valid=true, .kind=5, .revision=trim_revision, .param1=cursor};
+                          marking ? mark_in_set : edit_end, shown.start, shown.end, sam_pvs_waveform(),
+                          phrase_active, loop_active, marking, (int)cursor-1, zero_cross);
+                display_cache = (display_cache_t){.valid=true, .kind=5, .revision=trim_revision,
+                                                 .param1=cursor, .param2=bounds};
             }
         } else if (bank_mode) {
             notice_active = false;
@@ -665,20 +669,29 @@ static void request_transport(enum trim_action action) {
     if (loop_active || marking) sam_pvs_clear_delay();
 }
 
-/* Handle the second edge of A+B in either order, including a single scan.
+/* Handle the second edge of A+B or Trim A+C in either order, including a single scan.
  * Consume both mode taps before the selector or lock handlers see them. */
 static void sample_keys(matrix_state_t *event) {
     const uint16_t b = 1u << 13;
     const uint16_t loop_keys = (1u << 12) | b;
-    if ((event->down & 0xf000u) == loop_keys && (event->pressed & loop_keys) &&
+    const uint16_t snap_keys = (1u << 12) | (1u << 14);
+    uint16_t chord = event->down & 0xf000u;
+    if ((chord == loop_keys || (trim_mode && chord == snap_keys)) && (event->pressed & chord) &&
         lock_button < 0 && preset_button < 0) {
         bool selecting = selector.pending;
         selector.armed = selector.pending = selector.open = false;
         if (selecting) update_contexts(true);
-        modifier_down[0] = modifier_down[1] = false;
-        modifier_used[0] = modifier_used[1] = true;
-        event->pressed &= (uint16_t)~loop_keys;
-        if (!bank_mode) request_transport(loop_active ? TRIM_IDLE : TRIM_LOOP);
+        unsigned other = chord == loop_keys ? 1 : 2;
+        modifier_down[0] = modifier_down[other] = false;
+        modifier_used[0] = modifier_used[other] = true;
+        event->pressed &= (uint16_t)~chord;
+        if (chord == snap_keys) {
+            zero_cross = !zero_cross;
+            sam_pvs_set_zero_cross(zero_cross);
+            reset_key = -1;
+            notice_active = false;
+            ++trim_revision;
+        } else if (!bank_mode) request_transport(loop_active ? TRIM_IDLE : TRIM_LOOP);
         return;
     }
     if (event->pressed & ~b) {
@@ -1127,9 +1140,14 @@ void pvs_print_status(void) {
     printf("Keypad: A=Voice(Speed/Pitch<->Mouth/Throat) B=Sample/Delay/DelayFX C=Chromatic D=Bank/preset; A+D=USB edit; B+C=BOOTSEL\n");
     print_voice();
     trim_t *t = current_trim();
-    if (t) printf("Trim bank%u key%c: %u..%u / 10000 %s\n", last_bank,
-                  keypad_label((unsigned)last_button), t->start, t->end,
-                  loop_active ? "LOOP" : marking ? "MARK" : phrase_active ? "ONE SHOT" : "STOP");
+    if (t) {
+        trim_t shown = *t;
+        sam_pvs_trim_display(&shown.start, &shown.end);
+        printf("Trim bank%u key%c: %u..%u / 10000 %s ZC:%s\n", last_bank,
+               keypad_label((unsigned)last_button), shown.start, shown.end,
+               loop_active ? "LOOP" : marking ? "MARK" : phrase_active ? "ONE SHOT" : "STOP",
+               zero_cross ? "on" : "off");
+    }
     printf("Delay:%ums Fdbk:%u%% Mix:%u%% Bits:%u LPF\n",
            (unsigned)delay_ms, (unsigned)delay_feedback,
            (unsigned)delay_mix, (unsigned)delay_bits);
@@ -1149,6 +1167,7 @@ void pvs_init(void) {
     for (unsigned i = 0; i < 12; ++i)
         for (unsigned j = 0; j < 12; ++j) trims[i][j] = (trim_t){0, SAM_TRIM_FULL};
     sam_pvs_init();
+    sam_pvs_set_zero_cross(zero_cross);
     matrix_init();
     pots_init();
     ws2812_init();
@@ -1166,7 +1185,7 @@ void pvs_init(void) {
     update_leds();
     pvs_print_status();
     printf("A voice (speed/pitch <-> mouth/throat); B sample->delay->delayfx; C chromatic; D bank browser / hold+phrase key presets\n"
-           "Tap B then hold B: pot1 selects Trim/Sample/Delay/Delay FX. A+B loop. Trim: * start, # end, 0 once, *+# mark.\n"
+           "Tap B then hold B: pot1 selects Trim/Sample/Delay/Delay FX. A+B loop. Trim: * start, # end, 0 once, *+# mark, A+C zero cross.\n"
            "Hold B/C/A + phrase: release stores sample/pitch/voice lock; hold2s clears\n"
            "Hold D + phrase: release loads preset; hold2s stores. Hold D + B clears bank locks.\n"
            "A+D: USB edit; B+C or serial bootsel: firmware update. Repress playing phrase to restart.\n");

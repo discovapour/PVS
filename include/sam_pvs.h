@@ -14,6 +14,9 @@ bool sam_pvs_say(const char *text);
 bool sam_pvs_say_phonetic(const char *phonemes);
 /* Phrase bounds are hundredths of a percent, with an exclusive end. */
 #define SAM_TRIM_FULL 10000u
+void sam_pvs_set_zero_cross(bool enabled);
+/* Convert manual percentages to the audible display positions, if available. */
+void sam_pvs_trim_display(uint16_t *start, uint16_t *end);
 bool sam_pvs_play(const char *text, bool phonetic, uint16_t start, uint16_t end);
 /* Called at the end of each pass. Return false to finish and drain audio. */
 typedef bool (*sam_repeat_fn)(uint16_t *start, uint16_t *end);

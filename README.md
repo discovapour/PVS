@@ -69,6 +69,7 @@ The keypad uses the printed labels shown below:
 | Tap B, then hold B on the second press | Start on Trim. Turn pot 1 to browse Trim → Sample → Delay → Delay FX. Release B to open the page. |
 | In Trim, tap * or # | Edit Start or End for the last phrase. Double-tap the same key to reset that endpoint. |
 | In Trim, tap 0 | Play the cut once, even when a loop is running. |
+| In Trim, press A + C together | Toggle automatic zero-crossing snap. A highlighted ZC means on. |
 | In Trim, press * + # together | Audition the whole phrase in Mark. Release both keys, tap * at the start and # at the end. |
 | Press a phrase key during playback | Stop the current phrase and play the selected phrase once from its start marker. |
 | Tap D | Enter or exit Bank Mode (compact OLED phrase list: keys 1–9, *, 0, # load banks 1–12; pot 2 scrolls rows; pot 1 pans long phrases) |
@@ -135,6 +136,19 @@ to set the start, release it, then tap `#` to save the end. You can skip
 the first tap to start at zero. If the phrase finishes without an end tap,
 the original cut stays intact. Refine the cut with the knobs and tap `0`
 to check it.
+
+**Zero crossing** starts on. Press A+C in Trim to switch it off or on
+for all phrases until restart. A highlighted **ZC** indicates snapping.
+The original knob or Mark positions stay in memory. Switch snapping off
+to hear the exact manual cut. Changes apply on the next trigger or loop
+pass, including when playing outside Trim.
+
+Each marker searches up to 64 dry samples in either direction (about
+2.9 ms at 22.05 kHz). The search prefers a pair of crossings in the same
+direction to reduce clicks. It narrows for short slices and leaves full
+phrase edges and markers without nearby crossings alone. The OLED shows
+the resulting percentages. Streamed phrases may need a silent pass to
+locate the crossings on the first playback after an edit.
 
 The instrument remembers a separate range for every bank and key in RAM
 until power-off. No phrase file, preset or lock is rewritten. The browser

@@ -138,6 +138,9 @@ static bool shown_edit_end, shown_play, shown_loop;
 static unsigned loop_calls;
 static uint16_t mark_position;
 static int shown_cursor;
+static bool snap_enabled, shown_snap;
+void sam_pvs_set_zero_cross(bool enabled) { snap_enabled = enabled; }
+void sam_pvs_trim_display(uint16_t *start, uint16_t *end) { (void)start; (void)end; }
 uint16_t sam_pvs_play_position(void) { return mark_position; }
 void oled_home_transport(char key, bool playing, bool looping) {
     shown_key = key; shown_play = playing; shown_loop = looping;
@@ -162,7 +165,8 @@ bool sam_pvs_loop(const char *text, bool phonetic, uint16_t start, uint16_t end,
     return false;
 }
 void oled_trim(unsigned bank, char key, bool edit_end, uint16_t start, uint16_t end,
-               const uint8_t *peaks, bool playing, bool looping, bool marking, int cursor) {
+               const uint8_t *peaks, bool playing, bool looping, bool marking, int cursor, bool zero_cross) {
+    shown_snap = zero_cross;
     assert(!marking || !looping);
     shown_cursor = cursor;
     (void)bank; (void)peaks;
@@ -1084,6 +1088,28 @@ static void toggle_loop(void) {
     event(AB,0,60);
     event(0,matrix_event.down & AB,60);
 }
+enum { AC = (1u << 12) | (1u << 14) };
+static void test_snap_shortcuts(void) {
+    boot(); enter_trim();
+    event(AC,0,20); event(0,AC,20); tick(60);
+    assert(!snap_enabled && !shown_snap && !speech_calls);
+    lock_short(13,10); lock_short(14,11); lock_short(15,12);
+    assert(lock_writes==3 && disk_locks[0][9].flags==LOCK_VOICE);
+    assert(disk_locks[0][10].flags==LOCK_SAMPLE && disk_locks[0][11].flags==LOCK_PITCH);
+    press(16); tap(14); release(16);
+    assert(lock_writes==4 && !disk_locks[0][9].flags && !disk_locks[0][11].flags);
+    pvs_controls_t c; pvs_controls_read(&c); assert(c.mode==9);
+    tap(13); pvs_controls_read(&c); assert(c.mode==0);
+    tap(10); tap(11); tap(12);
+    assert(speech_calls==3 && !strcmp(spoken[spoken_count-1].text,"phrase12"));
+    tap(15); pvs_controls_read(&c); assert(c.mode==3);
+    tap(15); event(AC,0,20); event(0,AC,20);
+    assert(!snap_enabled); /* Outside Trim, no ZC action. */
+    enter_trim(); event(AC,0,20); event(0,AC,20);
+    assert(snap_enabled);
+    press(13); press(16); tick(1);
+    assert(edit_active && edit_entries==1);
+}
 static void loop_stop(void) {
     mark_position = 3000;
     loop_event(0, 60);
@@ -1095,6 +1121,10 @@ static void loop_stop(void) {
     mark_position = 2500;
     loop_event(0, 60);
     assert(shown_cursor == 31);
+    loop_event(AC,60); loop_event(AC,60); loop_event(0,60);
+    assert(shown_play && shown_loop && !snap_enabled && !shown_snap);
+    loop_event(1u<<14,60); loop_event(AC,60); loop_event(0,60);
+    assert(shown_loop && shown_snap && snap_enabled && !lock_writes);
     for (unsigned i=0; i<70; ++i) {
         loop_event(1u << (i%2 ? 9 : 11), 20);
         loop_event(0, 20);
@@ -1145,6 +1175,11 @@ static void test_home_loop(void) {
 static void test_trim_transport(void) {
     boot(); enter_trim(); tap(11);
     assert(!loop_calls && !speech_calls);
+    assert(snap_enabled && shown_snap);
+    press(13); press(15); tick(220); release(13); release(15); tick(60);
+    assert(!snap_enabled && !shown_snap && !speech_calls && !lock_writes);
+    press(15); press(13); release(13); release(15); tick(60);
+    assert(snap_enabled && shown_snap && !speech_calls && !lock_writes);
     tap(1); tap(10); raw1=49151; tick(60);
     tap(12); raw1=16383; tick(60);
     clear_spoken(); during_loop=loop_stop;
@@ -1172,6 +1207,7 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "bootsel")) { test_bootsel(); return 0; }
     if (!strcmp(argv[1], "bootsel_eject")) { test_bootsel_eject(); return 0; }
     if (!strcmp(argv[1], "trim")) test_trim();
+    else if (!strcmp(argv[1], "snap_shortcuts")) test_snap_shortcuts();
     else if (!strcmp(argv[1], "home_loop")) test_home_loop();
     else if (!strcmp(argv[1], "trim_transport")) test_trim_transport();
     else if (!strcmp(argv[1], "trim_during_speech")) test_trim_during_speech();

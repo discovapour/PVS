@@ -184,13 +184,79 @@ static void test_loop(const char *text, bool phonetic) {
     assert(samples==end1-first);
 }
 
+static unsigned snap_pass;
+static bool disable_after_first(uint16_t *start, uint16_t *end) {
+    assert(*start==2500 && *end==7500);
+    sam_pvs_set_zero_cross(false);
+    return ++snap_pass < 2;
+}
+
+static void test_snap(void) {
+    reset();
+    assert(sam_pvs_play("THE CUT",false,0,10000));
+    unsigned length=samples, left=length/4, right=(length*3+3)/4;
+    assert(length>1024 && length<sizeof sample_reserve);
+    /* Use a known dry waveform. Both nearest crossings go in opposite
+     * directions. The least movement for a matching pair is +3 and +12. */
+    memset(sample_reserve,90,length);
+    memset(sample_reserve+left+3,160,right+1-(left+3));
+    memset(sample_reserve+right+12,170,length-right-12);
+    sam_pvs_set_zero_cross(true);
+    uint16_t start=2500, end=7500;
+    sam_pvs_trim_display(&start,&end);
+    assert(start==((left+3)*10000u+length/2)/length);
+    assert(end==((right+12)*10000u+length/2)/length);
+    reset(); record_audio=true;
+    assert(sam_pvs_loop("THE CUT",false,2500,7500,disable_after_first));
+    record_audio=false;
+    assert(snap_pass==2 && samples==2*(right-left)+9);
+    assert(!memcmp(recorded,sample_reserve+left+3,right-left+9));
+    assert(!memcmp(recorded+right-left+9,sample_reserve+left,right-left));
+    sam_pvs_set_zero_cross(true);
+    reset(); assert(sam_pvs_play("THE CUT",false,0,7500));
+    assert(samples==right+1); /* Only the end is free, so nearest wins. */
+    reset(); assert(sam_pvs_play("THE CUT",false,2500,10000));
+    assert(samples==length-left-3);
+    reset(); assert(sam_pvs_play("THE CUT",false,4000,6000));
+    assert(samples==(length*6+9)/10-length*4/10); /* No nearby crossing. */
+    reset(); assert(sam_pvs_play("THE CUT",false,2500,2501));
+    assert(samples>0 && samples<=length/10000+2);
+    sam_pvs_set_zero_cross(false);
+}
+
+static void test_stream_snap(void) {
+    /* Pick actual crossing offsets independently from a full reference. */
+    reset(); record_audio=true;
+    assert(sam_pvs_play("HELLO FRIEND",false,0,10000));
+    record_audio=false;
+    unsigned length=samples, left=length/4, right=(length*3+3)/4;
+    unsigned best=129, a=0, b=0;
+    for (int dir=1; dir>=-1; dir-=2) {
+        for (int i=-64;i<=64;++i) for (int j=-64;j<=64;++j) {
+            unsigned x=left+i, y=right+j, cost=(unsigned)(abs(i)+abs(j));
+            if ((recorded[x-1]-128)*dir>0 || (recorded[x]-128)*dir<0 ||
+                (recorded[y-1]-128)*dir>0 || (recorded[y]-128)*dir<0) continue;
+            if (cost<best) { best=cost; a=x; b=y; }
+        }
+    }
+    assert(best>0 && best<=128 && a<b);
+    uint32_t expected=2166136261u;
+    for (unsigned i=a;i<b;++i) expected=expected*16777619u ^ recorded[i];
+    sam_pvs_set_zero_cross(true);
+    reset(); assert(sam_pvs_play("HELLO FRIEND",false,2500,7500));
+    assert(samples==b-a && pcm_hash==expected);
+    sam_pvs_set_zero_cross(false);
+}
+
 int main(void) {
     sam_pvs_init();
     sam_pvs_set_word_callback(before_word, NULL);
     sam_pvs_set_service_callback(service, NULL);
+    test_snap();
     test_trim("HELLO THERE MY FRIEND", false);
     test_loop("HELLO THERE MY FRIEND", false);
     reserve_capacity = 128;
+    test_stream_snap();
     test_trim("/HEH4LOW WER4LD", true); /* The cache cannot hold even one word. */
     test_loop("/HEH4LOW WER4LD", true);
     reserve_capacity = sizeof sample_reserve;

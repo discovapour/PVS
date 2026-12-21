@@ -15,7 +15,7 @@ void oled_print_status(void);
 
 void oled_notice(const char *top, const char *middle);
 void oled_trim(unsigned bank, char key, bool edit_end, uint16_t start, uint16_t end,
-               const uint8_t *peaks, bool playing, bool looping, bool marking, int playhead);
+               const uint8_t *peaks, bool playing, bool looping, bool marking, int playhead, bool zero_cross);
 void oled_home_transport(char key, bool playing, bool looping);
 
 #define OLED_BANK_VISIBLE_ROWS 6u

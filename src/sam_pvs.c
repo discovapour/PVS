@@ -3,6 +3,7 @@
 #include "pvs_memory.h"
 #include "sam_engine.h"
 #include "audio_pwm.h"
+#include "zero_cross.h"
 #include "pvs_config.h"
 #include "pico/stdlib.h"
 #include "hardware/clocks.h"
@@ -30,6 +31,29 @@ static uint8_t peaks[256], waveform[128];
 static uint32_t position, bucket_size, first, limit, preview_length;
 static bool measuring, collecting, preview_matches, repeating;
 static sam_voice_t preview_voice;
+static bool zero_cross, probing;
+static zc_edge_t edges[2];
+static struct {
+    bool valid;
+    uint16_t start, end;
+    uint32_t cuts[2];
+} snap;
+
+void sam_pvs_set_zero_cross(bool enabled) { zero_cross = enabled; }
+
+/* A long phrase need not fit in RAM. Retain only the two neighbourhoods
+ * during a silent pass, including any punctuation silence. */
+static void probe_edges(const uint8_t *pcm, uint32_t count) {
+    for (unsigned i = 0; i < 2; ++i) {
+        zc_edge_t *edge = &edges[i];
+        uint32_t lo = position > edge->lo ? position : edge->lo;
+        uint32_t hi = position + count < edge->hi ? position + count : edge->hi;
+        if (lo >= hi) continue;
+        uint8_t *dest = edge->pcm + (lo - edge->lo);
+        if (pcm) memcpy(dest, pcm + (lo - position), hi - lo);
+        else memset(dest, 128, hi - lo);
+    }
+}
 
 /* Record changes of loop bounds, not individual passes. At 8 kHz the
  * 4096-sample DMA queue can span eleven 50 ms knob updates. */
@@ -146,6 +170,7 @@ static bool write_pcm(const uint8_t *pcm, size_t count) {
 }
 /* Clip only at the output. The word cache always contains the original PCM. */
 static bool emit_pcm(const uint8_t *samples, size_t count) {
+    if (probing) probe_edges(samples, count);
     if (collecting) record_peaks(samples, count);
     uint32_t at = position;
     position += count;
@@ -287,6 +312,7 @@ static unsigned punctuation_pause(char c) {
 }
 static bool pause_ms(unsigned milliseconds) {
     uint32_t count = (uint64_t)milliseconds * voice.sample_rate / 1000u;
+    if (probing) probe_edges(NULL, count);
     if (collecting) record_peaks(NULL, count);
     uint32_t at = position;
     position += count;
@@ -357,10 +383,57 @@ static bool finish_stream(bool okay) {
     return okay && !cancelled;
 }
 
+static bool resolve_snap(uint16_t start, uint16_t end, bool allow_probe) {
+    if (!zero_cross || (!start && end == SAM_TRIM_FULL) || !preview_length ||
+        !preview_matches || measuring || collecting) return false;
+    if (snap.valid && snap.start == start && snap.end == end) return true;
+    bool cached = cache_used == preview_length;
+    if (!cached && !allow_probe) return false;
+    uint32_t left = (uint64_t)preview_length * start / SAM_TRIM_FULL;
+    uint32_t right = ((uint64_t)preview_length * end + SAM_TRIM_FULL - 1u) / SAM_TRIM_FULL;
+    /* Keep each search on its own side of the midpoint for very short cuts. */
+    unsigned radius = (right - left - 1u) / 2;
+    if (radius > ZC_RADIUS) radius = ZC_RADIUS;
+    zc_prepare(&edges[0], left, preview_length, radius);
+    zc_prepare(&edges[1], right, preview_length, radius);
+    if (cached) {
+        for (unsigned i = 0; i < 2; ++i)
+            memcpy(edges[i].pcm, cache_pcm + edges[i].lo, edges[i].hi - edges[i].lo);
+    } else {
+        uint32_t old_first = first, old_limit = limit, old_position = position;
+        first = edges[0].hi ? edges[0].lo : edges[1].lo;
+        limit = edges[1].hi ? edges[1].hi : edges[0].hi;
+        probing = measuring = true;
+        bool complete = render_pass(cache_text, strlen(cache_text), cache_phonetic) && position >= limit;
+        probing = measuring = false;
+        first = old_first;
+        limit = old_limit;
+        position = old_position;
+        if (!complete || !zero_cross) return false;
+    }
+    zc_resolve(edges, snap.cuts);
+    snap.start = start;
+    snap.end = end;
+    snap.valid = true;
+    return true;
+}
+
+void sam_pvs_trim_display(uint16_t *start, uint16_t *end) {
+    if (!resolve_snap(*start, *end, false)) return;
+    uint16_t left = ((uint64_t)snap.cuts[0] * SAM_TRIM_FULL + preview_length/2) / preview_length;
+    uint16_t right = ((uint64_t)snap.cuts[1] * SAM_TRIM_FULL + preview_length/2) / preview_length;
+    if (left < right) { *start = left; *end = right; }
+}
+
 static void set_window(uint16_t start, uint16_t end, size_t buffered) {
     uint32_t previous_first = first, previous_limit = limit;
-    first = (uint64_t)preview_length * start / SAM_TRIM_FULL;
-    limit = ((uint64_t)preview_length * end + SAM_TRIM_FULL - 1u) / SAM_TRIM_FULL;
+    if (resolve_snap(start, end, true)) {
+        first = snap.cuts[0];
+        limit = snap.cuts[1];
+    } else {
+        first = (uint64_t)preview_length * start / SAM_TRIM_FULL;
+        limit = ((uint64_t)preview_length * end + SAM_TRIM_FULL - 1u) / SAM_TRIM_FULL;
+    }
     if (limit <= first || (first == previous_first && limit == previous_limit)) return;
     if (window_count == sizeof windows / sizeof windows[0]) {
         --window_count;
@@ -442,6 +515,7 @@ static bool speak(const char *text, bool phonetic, bool phrase, uint16_t start, 
     /* A new voice or a cache miss needs a length before applying percentage
      * bounds. Measure silently with the existing cache and service callbacks. */
     if (phrase && (!trimmed || !reuse)) {
+        snap.valid = false;
         /* Keep the previous envelope visible while retriggering the same sound. */
         if (!reuse) preview_length = 0;
         preview_voice = voice;
